@@ -95,6 +95,8 @@ ours and members'), and `call-entries` files the sample calls in a chat.
 `--demo-page video` shows a video and round video messages,
 `--demo-page video-expanded` the video playing in the full-window viewer, and
 `video-playing` or `note-playing` starts one of them, silently.
+`tiktok-video` shows a forwarded portrait video without an inline thumbnail
+before download; `tiktok-video-ready` shows its recovered first-frame poster.
 Locked chats preview with `channel`, `locked`, `locked-open` (the code is
 `demo-code`), `locked-prompt`, `locked-setup`, and `keyring`; the app lock
 with `app-lock` (the password is `demo-password`), `app-lock-wrong`,

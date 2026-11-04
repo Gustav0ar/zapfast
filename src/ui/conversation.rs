@@ -6076,9 +6076,6 @@ fn settled_width(ui: &egui::Ui, view: &View<'_>, message: &Message, cap: f32) ->
             Content::Text { preview, .. } => preview.is_some(),
             Content::Document { .. } | Content::Audio { .. } | Content::Poll { .. } => true,
             Content::Interactive { card, .. } => card.is_some(),
-            // Videos without a poster use the file-row layout, except the
-            // round ones, which always draw as a circle.
-            Content::Video { note, .. } => !note && message.thumbnail.is_none(),
             _ => false,
         };
     card.then(|| {
@@ -10697,29 +10694,13 @@ fn video(
 ) -> f32 {
     use crate::video::State;
     let palette = view.palette;
-    // A video sent before ZapFast made thumbnails has none; its file is
-    // here, so its first frame stands in. Without either, it is a file card.
-    let thumbnail = message.thumbnail.as_deref();
-    if thumbnail.is_none() && media.path.is_none() {
-        let title = if gif { "GIF" } else { "Video" };
-        let mut detail = Vec::new();
-        if let Some(seconds) = seconds {
-            detail.push(crate::util::duration(seconds));
-        }
-        detail.push(crate::util::bytes(media.size));
-        attachment(
-            ui,
-            view,
-            message,
-            media,
-            Icon::Video,
-            title,
-            &detail.join(" · "),
-            width,
-            actions,
-        );
-        return width;
-    }
+    // A missing inline thumbnail does not change a video into a file row.
+    // Keep its frame and play target while downloading; the first decoded
+    // frame becomes its poster once the file is available.
+    let thumbnail = message
+        .thumbnail
+        .as_deref()
+        .filter(|bytes| !bytes.is_empty());
     let limit = width.min(PICTURE_WIDTH);
     // Without its size, a widescreen frame that fills the bubble: the hint is
     // in pixels, so a bare 16 by 9 would shrink it to the narrowest picture.
@@ -10730,6 +10711,14 @@ fn video(
         PICTURE_HEIGHT.min(limit * 1.3),
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(bubble_id(&view.chat.id, &message.id).with("video"), rect);
+    });
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, 6.0, palette.surface);
+    }
+
     let playing = match (&media.path, gif) {
         (Some(path), true) => Some(animation::frame(
             ui,

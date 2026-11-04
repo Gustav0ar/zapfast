@@ -1917,6 +1917,45 @@ fn video_sample(app: &mut App, play: Option<&str>) {
     }
 }
 
+/// A forwarded portrait video with a TikTok caption and no inline JPEG.
+/// The ready state demonstrates recovery from the downloaded first frame.
+fn forwarded_video_sample(app: &mut App, downloaded: bool) {
+    let chat = SAMPLES[0].id;
+    let mut media = media(
+        "video/mp4",
+        stock::PORTRAIT_VIDEO.len() as u64,
+        Some(360),
+        Some(640),
+    );
+    if downloaded {
+        media.path = Some(stock::save(
+            &app.dirs.media_cache_dir(),
+            "demo-portrait.mp4",
+            stock::PORTRAIT_VIDEO,
+        ));
+    }
+    let mut row = message(
+        chat,
+        "tiktok-video",
+        false,
+        crate::util::now() - 120,
+        Content::Video {
+            caption: Some("https://vt.tiktok.com/demo/".into()),
+            media,
+            seconds: Some(stock::CLIP_SECONDS),
+            gif: false,
+            note: false,
+        },
+    );
+    row.forwarded = true;
+    app.conversations.get_mut(chat).unwrap().messages = vec![row];
+    app.open_chat = Some(chat.into());
+    app.settings.auto_download = false;
+    app.typing.clear();
+    app.scroll_to_bottom = true;
+    app.video.silence();
+}
+
 /// Replaces the first chat with a synthetic four-picture WhatsApp album.
 fn media_album_sample(app: &mut App, grouped: bool) {
     let chat = SAMPLES[0].id;
@@ -2189,6 +2228,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     path: app.dirs.media_cache_dir().join("demo-video.mp4"),
                 });
             }
+            "tiktok-video" => forwarded_video_sample(app, false),
+            "tiktok-video-ready" => forwarded_video_sample(app, true),
             "video" => video_sample(app, None),
             "video-playing" => video_sample(app, Some("demo-video")),
             "video-expanded" => {
@@ -9747,6 +9788,8 @@ mod tests {
             "motion-preview",
             "motion-viewer",
             "voice-presence",
+            "tiktok-video",
+            "tiktok-video-ready",
             "video",
             "video-playing",
             "video-expanded",
@@ -23520,8 +23563,8 @@ mod tests {
         );
     }
 
-    /// A video sent before ZapFast made thumbnails has none. With its file
-    /// here it still shows as a video; only without either is it a file card.
+    /// A forwarded video keeps its poster layout even when the message has
+    /// no inline thumbnail and its file has not downloaded yet.
     #[test]
     fn a_video_without_a_thumbnail_shows_from_its_file() {
         fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -23559,10 +23602,86 @@ mod tests {
         let rows = &mut app.conversations.get_mut(chat).unwrap().messages;
         if let Content::Video { media, .. } = &mut rows[0].content {
             media.path = None;
+            media.width = Some(360);
+            media.height = Some(640);
         }
+        rows[0].forwarded = true;
         assert!(
-            card(&drawn(&mut app, &ctx)),
-            "without a thumbnail or a file it is a card to download"
+            !card(&drawn(&mut app, &ctx)),
+            "a missing thumbnail still shows a portrait video, not a file card"
+        );
+        let rect = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(
+                    crate::ui::conversation::bubble_id(chat, "demo-video").with("rect"),
+                )
+            })
+            .expect("the video bubble");
+        assert!(rect.height() > 300.0, "portrait video layout: {rect:?}");
+    }
+
+    #[test]
+    fn a_forwarded_video_without_a_thumbnail_downloads_then_plays_from_its_play_button() {
+        let mut app = app();
+        forwarded_video_sample(&mut app, false);
+        app.backend.record_demo_commands();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        assert!(
+            app.backend
+                .take_demo_commands()
+                .iter()
+                .all(|command| !matches!(command, crate::backend::Command::Download { .. })),
+            "automatic downloads are disabled"
+        );
+        let rect = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(
+                    crate::ui::conversation::bubble_id(SAMPLES[0].id, "tiktok-video").with("video"),
+                )
+            })
+            .expect("the video has a play target before any thumbnail arrives");
+        assert!(rect.height() > rect.width());
+        for pressed in [true, false] {
+            frame_with(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(rect.center()),
+                    egui::Event::PointerButton {
+                        pos: rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let commands = app.backend.take_demo_commands();
+        assert_eq!(commands.iter().filter(|command| matches!(command,
+            crate::backend::Command::Download { message, manual: true, .. } if message == "tiktok-video"
+        )).count(), 1, "the play button downloads the video once");
+        let path = stock::save(
+            &app.dirs.media_cache_dir(),
+            "recovered-portrait.mp4",
+            stock::PORTRAIT_VIDEO,
+        );
+        let (backend, events) = crate::backend::Backend::detached();
+        app.backend = backend;
+        events
+            .send(crate::backend::Event::Media {
+                card: None,
+                chat: SAMPLES[0].id.into(),
+                message: "tiktok-video".into(),
+                result: Ok(path),
+            })
+            .unwrap();
+        render(&mut app, &ctx);
+        assert_eq!(
+            app.video.message(),
+            Some("tiktok-video"),
+            "the requested video starts when its download completes"
         );
     }
 

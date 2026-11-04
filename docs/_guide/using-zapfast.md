@@ -493,6 +493,10 @@ speed stays for the next video until ZapFast quits. Already downloaded videos
 play from their local file. Playback
 waits for the download to finish; videos over the
 [64 MiB automatic download limit](#attachments) download when you click them.
+A video keeps its portrait or landscape frame and play button even when the
+message has no thumbnail. Once its file downloads, the first frame becomes
+the poster. Forwarded videos, including TikTok shares, use the same layout;
+their caption stays below the video. Automatic downloads follow your setting.
 Double-click one, or use the button at the end of its
 controls, to play it in the full-window viewer:
 Space plays and pauses, the arrows jump five seconds, M mutes, S changes the
