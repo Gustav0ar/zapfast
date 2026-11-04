@@ -17,54 +17,76 @@ impl super::Worker {
         if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
             return;
         }
-        let Ok(rows) = self.archive.rows_with_raw() else {
-            return;
-        };
         let mut complete = true;
-        for (chat, id, raw) in rows {
-            use whatsapp_rust::waproto::buffa::Message as _;
-            let Ok(raw) = wa::Message::decode_from_slice(&raw) else {
-                continue;
+        let mut after = 0;
+        loop {
+            let Ok(rows) = self.archive.link_previews_with_raw(after) else {
+                return;
             };
-            if !raw.get_base_message().extended_text_message.is_set() {
-                continue;
+            if rows.is_empty() {
+                break;
             }
-            let Ok(Some(existing)) = self.archive.message(&chat, &id) else {
-                complete = false;
-                continue;
-            };
-            if existing.edited || !matches!(existing.content, crate::model::Content::Text { .. }) {
-                continue;
-            }
-            let Some(mut content) = super::classify(&raw) else {
-                continue;
-            };
-            if !matches!(
-                content,
-                crate::model::Content::Text {
-                    preview: Some(_),
-                    ..
-                }
-            ) {
-                continue;
-            }
-            content.keep_local_paths(&existing.content);
-            let thumbnail = existing
-                .thumbnail
-                .or_else(|| super::thumbnail_of(raw.get_base_message()));
-            if self
-                .archive
-                .set_derived(
-                    &chat,
-                    &id,
-                    &content,
-                    &existing.mentions,
-                    thumbnail.as_deref(),
-                    existing.forwarded,
-                )
-                .is_err()
+            for crate::archive::RawMessage {
+                rowid,
+                chat,
+                id,
+                raw,
+            } in rows
             {
-                complete = false;
+                after = rowid;
+                use whatsapp_rust::waproto::buffa::Message as _;
+                let Ok(raw) = wa::Message::decode_from_slice(&raw) else {
+                    continue;
+                };
+                if !raw.get_base_message().extended_text_message.is_set() {
+                    continue;
+                }
+                let Ok(Some(mut existing)) = self.archive.message(&chat, &id) else {
+                    complete = false;
+                    continue;
+                };
+                if existing.edited
+                    || !matches!(existing.content, crate::model::Content::Text { .. })
+                {
+                    continue;
+                }
+                let Some(mut content) = super::classify(&raw) else {
+                    continue;
+                };
+                if !matches!(
+                    content,
+                    crate::model::Content::Text {
+                        preview: Some(_),
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                content.keep_local_paths(&existing.content);
+                if let (
+                    crate::model::Content::Text { preview: new, .. },
+                    crate::model::Content::Text { preview, .. },
+                ) = (&mut content, &mut existing.content)
+                {
+                    std::mem::swap(preview, new);
+                }
+                let thumbnail = existing
+                    .thumbnail
+                    .or_else(|| super::thumbnail_of(raw.get_base_message()));
+                if self
+                    .archive
+                    .set_derived(
+                        &chat,
+                        &id,
+                        &existing.content,
+                        &existing.mentions,
+                        thumbnail.as_deref(),
+                        existing.forwarded,
+                    )
+                    .is_err()
+                {
+                    complete = false;
+                }
             }
         }
         if complete {
@@ -96,6 +118,8 @@ const USER_AGENT: &str = concat!("ZapFast/", env!("CARGO_PKG_VERSION"));
 const TOTAL_TIME: Duration = Duration::from_secs(5);
 const MAX_PAGE: usize = 512 * 1024;
 const MAX_IMAGE: usize = 2 * 1024 * 1024;
+pub(super) const PICTURE_LIMIT: u64 = MAX_IMAGE as u64;
+pub(super) const PICTURE_LIMIT_ERROR: &str = "Link preview exceeds the 2 MiB download limit";
 const MAX_REDIRECTS: usize = 5;
 const THUMB_SIDE: u32 = 300;
 const MIN_SIDE: u32 = 16;
@@ -106,6 +130,23 @@ const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 const JPEG_QUALITY: u8 = 70;
 const TITLE_CHARS: usize = 300;
 const DESCRIPTION_CHARS: usize = 600;
+
+/// Bound decoded pixels before egui opens a downloaded preview. Reading the
+/// header keeps full-quality pixels without decoding the image twice.
+pub(super) fn valid_picture(path: &std::path::Path) -> bool {
+    image::ImageReader::open(path)
+        .ok()
+        .and_then(|reader| reader.with_guessed_format().ok())
+        .and_then(|reader| reader.into_dimensions().ok())
+        .is_some_and(|(width, height)| {
+            width > 0
+                && height > 0
+                && width <= MAX_SOURCE_SIDE
+                && height <= MAX_SOURCE_SIDE
+                // Allow for 16-bit RGBA sources as well as 8-bit JPEGs.
+                && u64::from(width) * u64::from(height) * 8 <= MAX_DECODE_BYTES
+        })
+}
 
 /// What a page says about itself, for the preview under an outgoing link.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -945,6 +986,25 @@ mod tests {
         assert_eq!(thumbnail(&png(20, 8193)), None);
         assert!(thumbnail(&png(8192, 20)).is_some());
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn downloaded_picture_checks_dimensions_without_reducing_quality() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("preview.jpg");
+        let small = png(640, 360);
+        for (bytes, accepted) in [
+            (small.clone(), true),
+            (b"not an image".to_vec(), false),
+            (png_claiming(&small, 60000, 60000), false),
+            (png_claiming(&small, 8192, 8192), false),
+            (png_claiming(&small, 4096, 4096), false),
+            (png_claiming(&small, 8193, 100), false),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(valid_picture(&path), accepted);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[tokio::test]

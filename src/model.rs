@@ -1585,10 +1585,28 @@ impl Content {
         }
     }
 
-    /// Carries downloaded file paths over from `old` when rederiving content
-    /// from the raw protobuf: the main attachment and each carousel card's image.
+    /// A changed link must not inherit the previous link's picture or transfer state.
+    pub fn can_reuse_media(&self, old: &Content) -> bool {
+        match (self, old) {
+            (
+                Self::Text {
+                    preview: Some(new), ..
+                },
+                Self::Text {
+                    preview: Some(old), ..
+                },
+            ) => new.url == old.url,
+            (Self::Text { .. }, _) | (_, Self::Text { .. }) => false,
+            _ => true,
+        }
+    }
+
+    /// Carries downloaded file paths over from `old` when rederiving content:
+    /// the main attachment, link picture and each carousel card's image.
     pub fn keep_local_paths(&mut self, old: &Content) {
-        if let (Some(new), Some(old)) = (self.media_mut(), old.media()) {
+        if self.can_reuse_media(old)
+            && let (Some(new), Some(old)) = (self.media_mut(), old.media())
+        {
             new.path = old.path.clone();
         }
         if let (
@@ -1621,7 +1639,8 @@ impl Content {
     /// downloaded where this copy has none: the attachment, a motion photo's
     /// clip, and each carousel card's image. A file this copy has stays.
     pub fn fill_local_paths(&mut self, other: &Content) {
-        if let (Some(new), Some(old)) = (self.media_mut(), other.media())
+        if self.can_reuse_media(other)
+            && let (Some(new), Some(old)) = (self.media_mut(), other.media())
             && new.path.is_none()
         {
             new.path = old.path.clone();

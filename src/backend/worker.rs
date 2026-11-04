@@ -8933,8 +8933,26 @@ impl Worker {
                 card,
                 chat,
                 id,
+                preview_url,
                 result,
-            } => self.downloaded(chat, id, card, result),
+            } => {
+                let changed = preview_url.is_some_and(|url| {
+                    !matches!(self.archive.message(&chat, &id).ok().flatten(),
+                        Some(Message { content: Content::Text { preview: Some(preview), .. }, .. })
+                        if preview.url == url)
+                });
+                if changed {
+                    // A link was edited during the transfer. Discard its old
+                    // poster and resolve the current message's keys again.
+                    if let Ok(path) = result {
+                        let _ = tokio::fs::remove_file(path).await;
+                    }
+                    self.downloads.remove(&(chat.clone(), id.clone(), card));
+                    self.download_media(chat, id, card, false);
+                } else {
+                    self.downloaded(chat, id, card, result);
+                }
+            }
             Command::DownloadMotion { chat, message } => self.download_motion(chat, message),
             Command::MotionDownloaded { chat, id, result } => {
                 let result = result.and_then(|path| {
@@ -10242,12 +10260,19 @@ impl Worker {
             self.downloaded(chat, id, card, Err(ATTACHMENT_LIMIT_ERROR.to_owned()));
             return;
         }
-        let limit = if manual {
+        let link_picture = base.extended_text_message.is_set();
+        let limit = if link_picture {
+            link_preview::PICTURE_LIMIT
+        } else if manual {
             u64::MAX
         } else {
             ATTACHMENT_DOWNLOAD_LIMIT
         };
-        let deadline = attachment_deadline(downloadable.file_length());
+        let deadline = if link_picture {
+            Duration::from_secs(20)
+        } else {
+            attachment_deadline(downloadable.file_length())
+        };
         // Keep metadata needed for one media re-upload request and retry.
         let media_key = base
             .image_message
@@ -10277,12 +10302,36 @@ impl Worker {
         let reupload = !self.sticker_downloads.contains(&(chat.clone(), id.clone()));
         let jid = Self::jid_of(&chat);
         let row = self.archive.message(&chat, &id).ok().flatten();
+        let preview_url = if link_picture {
+            match classify(&message) {
+                Some(Content::Text {
+                    preview: Some(preview),
+                    ..
+                }) => Some(preview.url),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if link_picture
+            && preview_url.as_ref().is_none_or(|url| {
+                !matches!(row.as_ref().map(|row| &row.content),
+                Some(Content::Text { preview: Some(preview), .. }) if &preview.url == url)
+            })
+        {
+            self.downloaded(
+                chat,
+                id,
+                card,
+                Err("Link preview download keys are out of date".to_owned()),
+            );
+            return;
+        }
         let is_from_me = row.as_ref().is_some_and(|row| row.from_me);
         let participant = match (&jid, &row) {
             (Some(jid), Some(row)) if jid.is_group() => Self::jid_of(&row.sender),
             _ => None,
         };
-        let link_picture = base.extended_text_message.is_set();
         let mut fresh_base = base;
         let mut refreshed = move |direct: String| -> Option<Box<dyn Downloadable>> {
             if let Some(media) = fresh_base.image_message.as_option_mut() {
@@ -10338,8 +10387,8 @@ impl Worker {
         // with (#363); the cache keeps names unique by message.
         let own_folder = dir != self.dirs.media_cache_dir();
         let commands = self.commands.clone();
-        // A card's picture is small and has no ring of its own.
-        let progress = card.is_none().then(|| {
+        // Preview pictures have no progress ring of their own.
+        let progress = (card.is_none() && !link_picture).then(|| {
             let (chat, message) = (chat.clone(), id.clone());
             Progress::new(
                 self.events.clone(),
@@ -10429,10 +10478,31 @@ impl Worker {
                 }
             })
             .await;
+            let result = if link_picture {
+                match result {
+                    Ok(path) => tokio::task::spawn_blocking(move || {
+                        if link_preview::valid_picture(&path) {
+                            Ok(path)
+                        } else {
+                            let _ = std::fs::remove_file(path);
+                            Err("Link preview has invalid or excessive image dimensions".to_owned())
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("Could not validate link preview".to_owned())),
+                    Err(error) if error == ATTACHMENT_LIMIT_ERROR => {
+                        Err(link_preview::PICTURE_LIMIT_ERROR.to_owned())
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                result
+            };
             let _ = commands.send(Command::Downloaded {
                 card,
                 chat,
                 id,
+                preview_url,
                 result,
             });
         });
@@ -17996,6 +18066,56 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn link_preview_download_cannot_attach_to_a_link_edited_during_transfer() {
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        let chat = "200@s.whatsapp.net";
+        worker.archive.ensure_chat(chat, "Synthetic").unwrap();
+        let raw = full_link_preview_fixture();
+        let mut row = crate::archive::tests::message(chat, "edited-link", 1, false);
+        row.content = classify(&raw).unwrap();
+        let Content::Text {
+            preview: Some(preview),
+            ..
+        } = &mut row.content
+        else {
+            panic!("link fixture")
+        };
+        let previous_url = std::mem::replace(&mut preview.url, "https://example.com/new".into());
+        row.edited = true;
+        worker
+            .archive
+            .insert_message(&row, Some(&raw.encode_to_vec()))
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("old-picture.jpg");
+        std::fs::write(&path, b"old picture").unwrap();
+        worker.downloads.insert((chat.into(), row.id.clone(), None));
+        worker
+            .handle_command(Command::Downloaded {
+                card: None,
+                chat: chat.into(),
+                id: row.id.clone(),
+                preview_url: Some(previous_url),
+                result: Ok(path.clone()),
+            })
+            .await;
+        assert!(!path.exists(), "the obsolete cached image is removed");
+        assert!(
+            worker
+                .archive
+                .message(chat, &row.id)
+                .unwrap()
+                .unwrap()
+                .content
+                .media()
+                .unwrap()
+                .path
+                .is_none()
+        );
+        assert!(worker.downloads.is_empty());
+    }
+
     #[test]
     fn link_preview_backfill_recovers_old_previews_and_keeps_edits_and_files() {
         let (mut worker, _events, _, _) = receipt_tests::worker();
@@ -18018,6 +18138,24 @@ mod tests {
                 .insert_message(&row, Some(&raw.encode_to_vec()))
                 .unwrap();
         }
+        for index in 0..130 {
+            let row = crate::archive::tests::message(chat, &format!("page-{index}"), 1, false);
+            worker
+                .archive
+                .insert_message(&row, Some(&raw.encode_to_vec()))
+                .unwrap();
+        }
+        let page = worker.archive.link_previews_with_raw(0).unwrap();
+        assert_eq!(page.len(), 128, "the migration retains at most one page");
+        assert!(page.iter().all(|row| row.id != "edited"));
+        assert_eq!(
+            worker
+                .archive
+                .link_previews_with_raw(page.last().unwrap().rowid)
+                .unwrap()
+                .len(),
+            4
+        );
         worker.backfill_link_previews();
         let old = worker
             .archive
@@ -18027,6 +18165,20 @@ mod tests {
         assert!(
             old.content.media().is_some(),
             "the retained protocol recovers the image"
+        );
+        assert!(
+            matches!(&old.content, Content::Text { text, .. } if text == "An existing message")
+        );
+        assert!(
+            worker
+                .archive
+                .message(chat, "page-129")
+                .unwrap()
+                .unwrap()
+                .content
+                .media()
+                .is_some(),
+            "the migration continues beyond the first page"
         );
         let edited = worker.archive.message(chat, "edited").unwrap().unwrap();
         assert_eq!(edited.content, Content::text("An existing message"));

@@ -74,8 +74,10 @@ button; clicking the preview opens the link. Article pictures keep their
 aspect ratio. When WhatsApp supplies a larger preview picture, ZapFast
 downloads it from WhatsApp into the account's cache, keeping the inline
 thumbnail while it loads. Preview pictures load even when automatic attachment
-downloads are off; the attachment setting still controls full photos and videos. Reading a
-received preview does not contact the linked website.
+downloads are off; the attachment setting still controls full photos and videos.
+Preview downloads stop after 20 seconds or 2 MiB. Images with excessive dimensions
+are refused; the inline thumbnail remains when a larger picture is unavailable.
+Reading a received preview does not contact the linked website.
 Small site icons keep a compact preview beside the text.
 
 Right-click a message to reply, react with any emoji, edit, forward, delete, or

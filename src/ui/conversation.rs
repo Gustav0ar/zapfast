@@ -9920,7 +9920,11 @@ fn preview_card(
             // The caption supplies padding; the image fills the card.
             let card_width = (width - if large { 0.0 } else { 16.0 }).max(0.0);
             ui.set_width(card_width);
-            preview_layout(ui, &palette, preview, thumbnail, card_width);
+            if large {
+                preview_layout(ui, &palette, preview, message, card_width, actions);
+            } else {
+                composer_preview_layout(ui, &palette, preview, thumbnail, card_width);
+            }
         })
         .response;
     ui.ctx().data_mut(|data| {
@@ -9936,27 +9940,10 @@ fn preview_card(
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if ui.is_rect_visible(response.rect)
-        && let Some(path) = preview.image.as_ref().and_then(|image| image.path.as_ref())
-        && (!path.is_file()
-            || ui
-                .ctx()
-                .try_load_texture(
-                    &crate::util::image_uri(path),
-                    egui::TextureOptions::LINEAR,
-                    egui::load::SizeHint::default(),
-                )
-                .is_err())
-    {
-        actions.push(Action::UnreadableMedia {
-            chat: message.chat.clone(),
-            message: message.id.clone(),
-            path: path.clone(),
-        });
-    }
     // Link pictures are preview assets, not full attachments. Fetch the
     // WhatsApp-hosted picture even when automatic attachment downloads are off.
-    if ui.is_rect_visible(response.rect)
+    if view.connected
+        && ui.is_rect_visible(response.rect)
         && let Some(image) = &preview.image
         && image.path.is_none()
         && matches!(image.state, MediaState::Idle)
@@ -9993,12 +9980,11 @@ fn preview_layout(
     ui: &mut egui::Ui,
     palette: &Palette,
     preview: &LinkPreview,
-    thumbnail: Option<(&str, &str, &[u8])>,
+    message: &Message,
     card_width: f32,
+    actions: &mut Vec<Action>,
 ) -> Rect {
-    if !large_preview(preview, thumbnail.map(|(_, _, bytes)| bytes)) {
-        return composer_preview_layout(ui, palette, preview, thumbnail, card_width);
-    }
+    let thumbnail = message.thumbnail.as_deref();
     ui.allocate_ui_with_layout(vec2(card_width, 0.0), Layout::top_down(Align::Min), |ui| {
         ui.set_width(card_width);
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -10007,7 +9993,7 @@ fn preview_layout(
             .and_then(|image| image.width.zip(image.height))
             .filter(|(w, h)| *w > 0 && *h > 0)
             .or_else(|| {
-                thumbnail.and_then(|(_, _, bytes)| {
+                thumbnail.and_then(|bytes| {
                     image::ImageReader::new(std::io::Cursor::new(bytes))
                         .with_guessed_format()
                         .ok()?
@@ -10015,9 +10001,7 @@ fn preview_layout(
                         .ok()
                 })
             });
-        let path = image
-            .and_then(|image| image.path.as_ref())
-            .filter(|path| path.is_file());
+        let path = image.and_then(|image| image.path.as_ref());
         if thumbnail.is_some()
             || path.is_some()
             || image.is_some_and(|image| matches!(image.state, MediaState::Downloading))
@@ -10032,25 +10016,48 @@ fn preview_layout(
             let (rect, _) = ui.allocate_exact_size(vec2(card_width, height), Sense::hover());
             if ui.is_rect_visible(rect) {
                 ui.painter().rect_filled(rect, 4.0, palette.surface);
-                let inline =
-                    thumbnail.map(|(chat, id, bytes)| thumbnail_uri(ui.ctx(), chat, id, bytes));
-                let full = path.map(|path| crate::util::image_uri(path));
-                if let Some(uri) = &full {
-                    crate::image_cache::touch(ui.ctx(), uri);
-                }
-                // Keep the inline JPEG while the full-size image is decoding.
-                let full_ready = full.as_ref().is_some_and(|uri| {
-                    matches!(
-                        ui.ctx().try_load_texture(
-                            uri,
-                            egui::TextureOptions::LINEAR,
-                            egui::load::SizeHint::default()
-                        ),
-                        Ok(egui::load::TexturePoll::Ready { .. })
-                    )
+                let full = path.and_then(|path| {
+                    let uri = crate::util::image_uri(path);
+                    crate::image_cache::touch(ui.ctx(), &uri);
+                    match ui.ctx().try_load_texture(
+                        &uri,
+                        egui::TextureOptions::LINEAR,
+                        egui::load::SizeHint::default(),
+                    ) {
+                        Ok(egui::load::TexturePoll::Ready { texture }) => Some(texture),
+                        Ok(egui::load::TexturePoll::Pending { .. }) => None,
+                        Err(_) => {
+                            actions.push(Action::UnreadableMedia {
+                                chat: message.chat.clone(),
+                                message: message.id.clone(),
+                                path: path.clone(),
+                            });
+                            None
+                        }
+                    }
                 });
-                if let Some(uri) = full.filter(|_| full_ready).or(inline) {
-                    let aspect = w as f32 / h as f32;
+                // Only retain/decode the inline JPEG until the full picture is ready.
+                let texture = full.or_else(|| {
+                    let uri = link_thumbnail_uri(
+                        ui.ctx(),
+                        preview,
+                        &message.chat,
+                        &message.id,
+                        thumbnail?,
+                    );
+                    match ui.ctx().try_load_texture(
+                        &uri,
+                        egui::TextureOptions::LINEAR,
+                        egui::load::SizeHint::default(),
+                    ) {
+                        Ok(egui::load::TexturePoll::Ready { texture }) => Some(texture),
+                        _ => None,
+                    }
+                });
+                if let Some(texture) = texture
+                    && rect.is_positive()
+                {
+                    let aspect = texture.size.x / texture.size.y;
                     let target = rect.width() / rect.height();
                     let uv = if aspect > target {
                         let half = target / aspect * 0.5;
@@ -10059,12 +10066,7 @@ fn preview_layout(
                         let half = aspect / target * 0.5;
                         Rect::from_min_max(pos2(0.0, 0.5 - half), pos2(1.0, 0.5 + half))
                     };
-                    egui::Image::new(uri)
-                        .maintain_aspect_ratio(false)
-                        .uv(uv)
-                        .fit_to_exact_size(rect.size())
-                        .corner_radius(4.0)
-                        .paint_at(ui, rect);
+                    paint_texture(ui, rect, texture.id, uv, 4.0);
                 }
                 if video {
                     let center = rect.center();
@@ -10156,7 +10158,7 @@ fn composer_preview_layout(
                 // Off-screen cards are laid out too; only a visible
                 // one keeps its thumbnail resident.
                 if ui.is_rect_visible(rect) {
-                    let uri = thumbnail_uri(ui.ctx(), chat, id, bytes);
+                    let uri = link_thumbnail_uri(ui.ctx(), preview, chat, id, bytes);
                     egui::Image::new(uri)
                         .fit_to_exact_size(rect.size())
                         .corner_radius(4.0)
@@ -10252,6 +10254,18 @@ fn location_card(
             actions.push(Action::OpenUrl(crate::geo::map_url(spot)));
         }
     });
+}
+
+/// An edited link's inline picture must not reuse the previous URL's cached bytes.
+fn link_thumbnail_uri(
+    ctx: &egui::Context,
+    preview: &LinkPreview,
+    chat: &str,
+    id: &str,
+    bytes: &[u8],
+) -> String {
+    let id = format!("{id}-link-{:x}", egui::Id::new(&preview.url).value());
+    thumbnail_uri(ctx, chat, &id, bytes)
 }
 
 pub(crate) fn thumbnail_uri(ctx: &egui::Context, chat: &str, id: &str, bytes: &[u8]) -> String {
@@ -12006,8 +12020,12 @@ mod tests {
                 ui,
                 &Palette::dark(),
                 &preview,
-                Some(("synthetic", "article", jpeg.get_ref())),
+                &Message {
+                    thumbnail: Some(jpeg.get_ref().clone()),
+                    ..message(Content::text("synthetic"))
+                },
                 300.0,
+                &mut Vec::new(),
             );
         });
         output.textures_delta.clear();
@@ -12047,8 +12065,12 @@ mod tests {
                             ui,
                             &Palette::dark(),
                             &preview,
-                            Some(("synthetic", "reel", jpeg.get_ref())),
+                            &Message {
+                                thumbnail: Some(jpeg.get_ref().clone()),
+                                ..message(Content::text("synthetic"))
+                            },
                             width,
+                            &mut Vec::new(),
                         );
                     });
                 });
@@ -12112,17 +12134,32 @@ mod tests {
             !large_preview(&preview, Some(jpeg.get_ref())),
             "a small site icon is not a media poster"
         );
+        let old_uri = link_thumbnail_uri(&ctx, &preview, "synthetic", "edited", jpeg.get_ref());
+        preview.url = "https://example.com/edited".into();
+        let new_uri = link_thumbnail_uri(&ctx, &preview, "synthetic", "edited", b"replacement");
+        assert_ne!(old_uri, new_uri);
+        let egui::load::BytesPoll::Ready { bytes, .. } = ctx.try_load_bytes(&new_uri).unwrap()
+        else {
+            panic!("the replacement thumbnail must be registered")
+        };
+        assert_eq!(
+            bytes.as_ref(),
+            b"replacement",
+            "the old cached JPEG must not win"
+        );
         preview.image = Some(Box::new(media(Some(640), Some(640))));
         with_still_view(|view| {
-            let view = View {
-                auto_download: false,
-                ..*view
-            };
-            for state in [
-                MediaState::Idle,
-                MediaState::Downloading,
-                MediaState::Failed("Expired".into()),
+            for (connected, state) in [
+                (false, MediaState::Idle),
+                (true, MediaState::Idle),
+                (true, MediaState::Downloading),
+                (true, MediaState::Failed("Expired".into())),
             ] {
+                let view = View {
+                    auto_download: false,
+                    connected,
+                    ..*view
+                };
                 preview.image.as_mut().unwrap().state = state.clone();
                 let row = message(Content::Text {
                     text: preview.url.clone(),
@@ -12138,8 +12175,8 @@ mod tests {
                         .iter()
                         .filter(|action| matches!(action, Action::Download { .. }))
                         .count(),
-                    usize::from(matches!(state, MediaState::Idle)),
-                    "only a visible idle preview requests its image"
+                    usize::from(connected && matches!(state, MediaState::Idle)),
+                    "only a connected, visible idle preview requests its image"
                 );
             }
         });
@@ -12149,7 +12186,7 @@ mod tests {
     fn link_preview_paints_the_full_resolution_texture_over_the_inline_jpeg() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("full-preview.png");
-        image::RgbImage::from_fn(640, 640, |x, y| {
+        image::RgbImage::from_fn(640, 320, |x, y| {
             let pixel = if (x / 4 + y / 4) % 2 == 0 { 255 } else { 0 };
             image::Rgb([pixel, pixel, pixel])
         })
@@ -12189,23 +12226,36 @@ mod tests {
                 }
             })
             .expect("full preview texture decoded");
-        assert_eq!(full.size, Vec2::splat(640.0));
+        assert_eq!(full.size, vec2(640.0, 320.0));
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             preview_layout(
                 ui,
                 &Palette::dark(),
                 &preview,
-                Some(("synthetic", "quality", jpeg.get_ref())),
+                &Message {
+                    thumbnail: Some(jpeg.get_ref().clone()),
+                    ..message(Content::text("synthetic"))
+                },
                 240.0,
+                &mut Vec::new(),
             );
         });
         output.textures_delta.clear();
-        assert!(
-            output
-                .shapes
-                .iter()
-                .any(|shape| shape.shape.texture_id() == full.id),
-            "the painted preview must use the 640px source, not the 72px JPEG"
+        let painted = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) => rect
+                    .brush
+                    .as_ref()
+                    .filter(|brush| brush.fill_texture_id == full.id),
+                _ => None,
+            })
+            .expect("the full-resolution image is painted");
+        assert_eq!(
+            painted.uv,
+            Rect::from_min_max(pos2(0.25, 0.0), pos2(0.75, 1.0)),
+            "crop uses decoded dimensions, not stale protocol dimensions"
         );
     }
 
