@@ -9954,8 +9954,9 @@ fn preview_card(
             path: path.clone(),
         });
     }
+    // Link pictures are preview assets, not full attachments. Fetch the
+    // WhatsApp-hosted picture even when automatic attachment downloads are off.
     if ui.is_rect_visible(response.rect)
-        && view.auto_download
         && let Some(image) = &preview.image
         && image.path.is_none()
         && matches!(image.state, MediaState::Idle)
@@ -12113,6 +12114,10 @@ mod tests {
         );
         preview.image = Some(Box::new(media(Some(640), Some(640))));
         with_still_view(|view| {
+            let view = View {
+                auto_download: false,
+                ..*view
+            };
             for state in [
                 MediaState::Idle,
                 MediaState::Downloading,
@@ -12125,7 +12130,7 @@ mod tests {
                 });
                 let mut actions = Vec::new();
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    preview_card(ui, view, &row, &preview, 240.0, &mut actions);
+                    preview_card(ui, &view, &row, &preview, 240.0, &mut actions);
                 });
                 output.textures_delta.clear();
                 assert_eq!(
@@ -12138,6 +12143,70 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn link_preview_paints_the_full_resolution_texture_over_the_inline_jpeg() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-preview.png");
+        image::RgbImage::from_fn(640, 640, |x, y| {
+            let pixel = if (x / 4 + y / 4) % 2 == 0 { 255 } else { 0 };
+            image::Rgb([pixel, pixel, pixel])
+        })
+        .save(&path)
+        .unwrap();
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(72, 72)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let preview = LinkPreview {
+            url: "https://www.instagram.com/reel/synthetic/".into(),
+            title: Some("Full-quality preview".into()),
+            description: None,
+            video: true,
+            image: Some(Box::new(Media {
+                path: Some(path.clone()),
+                ..media(Some(640), Some(640))
+            })),
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        let uri = crate::util::image_uri(&path);
+        let full = (0..100)
+            .find_map(|_| {
+                match ctx.try_load_texture(
+                    &uri,
+                    egui::TextureOptions::LINEAR,
+                    egui::load::SizeHint::default(),
+                ) {
+                    Ok(egui::load::TexturePoll::Ready { texture }) => Some(texture),
+                    Ok(egui::load::TexturePoll::Pending { .. }) => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        None
+                    }
+                    Err(error) => panic!("full preview failed: {error}"),
+                }
+            })
+            .expect("full preview texture decoded");
+        assert_eq!(full.size, Vec2::splat(640.0));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            preview_layout(
+                ui,
+                &Palette::dark(),
+                &preview,
+                Some(("synthetic", "quality", jpeg.get_ref())),
+                240.0,
+            );
+        });
+        output.textures_delta.clear();
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| shape.shape.texture_id() == full.id),
+            "the painted preview must use the 640px source, not the 72px JPEG"
+        );
     }
 
     /// Glass buttons leave the name no room in a narrow header (#626).
