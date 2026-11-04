@@ -68,6 +68,15 @@ a preview. If your phone has **Privacy > Advanced > Disable link previews** on,
 ZapFast makes no previews either, and it makes none until it has read that
 setting from your phone.
 
+Link previews in messages show a large picture above the title, description,
+and site name. Reels and other video links have a square poster with a play
+button; clicking the preview opens the link. Article pictures keep their
+aspect ratio. When WhatsApp supplies a larger preview picture, ZapFast
+downloads it from WhatsApp into the account's cache with automatic media
+downloads enabled, keeping the inline thumbnail while it loads. Reading a
+received preview does not contact the linked website.
+Small site icons keep a compact preview beside the text.
+
 Right-click a message to reply, react with any emoji, edit, forward, delete, or
 check when it was sent, delivered, and read. The reaction row has a **+** that
 opens the full emoji picker. Hover over a reaction to see who added it; in

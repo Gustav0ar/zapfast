@@ -21391,6 +21391,8 @@ mod tests {
     fn composed_preview(url: &str) -> crate::model::ComposedPreview {
         crate::model::ComposedPreview {
             preview: crate::model::LinkPreview {
+                video: false,
+                image: None,
                 url: url.into(),
                 title: Some("Fixture title".into()),
                 description: Some("Fixture description".into()),

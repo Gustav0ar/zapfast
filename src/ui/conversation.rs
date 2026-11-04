@@ -2569,7 +2569,8 @@ fn link_preview_strip(app: &mut App, ui: &mut egui::Ui) {
                     let right = ui.max_rect().right();
                     let (bar, _) = ui.allocate_exact_size(vec2(3.0, 0.0), Sense::hover());
                     let width = (ui.available_width() - 46.0).max(0.0);
-                    let card = preview_layout(ui, &palette, &composed.preview, thumbnail, width);
+                    let card =
+                        composer_preview_layout(ui, &palette, &composed.preview, thumbnail, width);
                     ui.painter().rect_filled(
                         Rect::from_x_y_ranges(bar.x_range(), card.y_range()),
                         2.0,
@@ -6029,6 +6030,22 @@ const CAROUSEL_GAP: f32 = 8.0;
 
 /// Returns the shared card width, bounded by [`CARD_WIDTH`] and `cap`.
 fn settled_width(ui: &egui::Ui, view: &View<'_>, message: &Message, cap: f32) -> Option<f32> {
+    if let Content::Text {
+        preview: Some(preview),
+        ..
+    } = &message.content
+        && large_preview(preview, message.thumbnail.as_deref())
+    {
+        return Some(
+            (if preview.is_video() {
+                240.0_f32
+            } else {
+                CARD_WIDTH
+            })
+            .min(cap)
+            .max(0.0),
+        );
+    }
     if matches!(
         message.content,
         Content::Location { .. } | Content::LiveLocation { .. }
@@ -7567,7 +7584,9 @@ fn context_menu(
     {
         actions.push(Action::SaveSticker(path.clone()));
     }
-    if let Some(media) = message.content.media() {
+    if !matches!(message.content, Content::Text { .. })
+        && let Some(media) = message.content.media()
+    {
         match &media.path {
             Some(path) => {
                 let open = if matches!(message.content, Content::Video { gif: false, .. }) {
@@ -9891,6 +9910,7 @@ fn preview_card(
     actions: &mut Vec<Action>,
 ) {
     let palette = view.palette;
+    let large = large_preview(preview, message.thumbnail.as_deref());
     let thumbnail = message
         .thumbnail
         .as_deref()
@@ -9898,10 +9918,10 @@ fn preview_card(
     let response = Frame::new()
         .fill(palette.window.gamma_multiply(0.35))
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
+        .inner_margin(if large { Margin::ZERO } else { Margin::same(8) })
         .show(ui, |ui| {
-            // Include margins in the settled card width.
-            let card_width = (width - 16.0).max(0.0);
+            // The caption supplies padding; the image fills the card.
+            let card_width = (width - if large { 0.0 } else { 16.0 }).max(0.0);
             ui.set_width(card_width);
             preview_layout(ui, &palette, preview, thumbnail, card_width);
         })
@@ -9919,16 +9939,199 @@ fn preview_card(
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(response.rect)
+        && let Some(path) = preview.image.as_ref().and_then(|image| image.path.as_ref())
+        && (!path.is_file()
+            || ui
+                .ctx()
+                .try_load_texture(
+                    &crate::util::image_uri(path),
+                    egui::TextureOptions::LINEAR,
+                    egui::load::SizeHint::default(),
+                )
+                .is_err())
+    {
+        actions.push(Action::UnreadableMedia {
+            chat: message.chat.clone(),
+            message: message.id.clone(),
+            path: path.clone(),
+        });
+    }
+    if ui.is_rect_visible(response.rect)
+        && view.auto_download
+        && let Some(image) = &preview.image
+        && image.path.is_none()
+        && matches!(image.state, MediaState::Idle)
+    {
+        actions.push(Action::Download {
+            manual: false,
+            card: None,
+            chat: message.chat.clone(),
+            message: message.id.clone(),
+        });
+    }
     if response.clicked() {
         actions.push(Action::OpenUrl(preview.url.clone()));
     }
+}
+
+/// Small site icons stay compact; media posters and WhatsApp's larger
+/// downloadable pictures use the expanded layout.
+fn large_preview(preview: &LinkPreview, thumbnail: Option<&[u8]>) -> bool {
+    preview.is_video()
+        || preview.image.is_some()
+        || thumbnail.is_some_and(|bytes| {
+            image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|reader| reader.into_dimensions().ok())
+                .is_some_and(|(w, h)| w >= 200 || h >= 200)
+        })
+}
+
+/// Received/sent link cards put the image above the caption, as WhatsApp
+/// does. The composer keeps its smaller, horizontal preview strip.
+fn preview_layout(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    preview: &LinkPreview,
+    thumbnail: Option<(&str, &str, &[u8])>,
+    card_width: f32,
+) -> Rect {
+    if !large_preview(preview, thumbnail.map(|(_, _, bytes)| bytes)) {
+        return composer_preview_layout(ui, palette, preview, thumbnail, card_width);
+    }
+    ui.allocate_ui_with_layout(vec2(card_width, 0.0), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(card_width);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let image = preview.image.as_ref();
+        let dimensions = image
+            .and_then(|image| image.width.zip(image.height))
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .or_else(|| {
+                thumbnail.and_then(|(_, _, bytes)| {
+                    image::ImageReader::new(std::io::Cursor::new(bytes))
+                        .with_guessed_format()
+                        .ok()?
+                        .into_dimensions()
+                        .ok()
+                })
+            });
+        let path = image
+            .and_then(|image| image.path.as_ref())
+            .filter(|path| path.is_file());
+        if thumbnail.is_some()
+            || path.is_some()
+            || image.is_some_and(|image| matches!(image.state, MediaState::Downloading))
+        {
+            let (w, h) = dimensions.unwrap_or((1, 1));
+            let video = preview.is_video();
+            let height = if video {
+                card_width
+            } else {
+                (card_width * h as f32 / w as f32).min(card_width * 1.5)
+            };
+            let (rect, _) = ui.allocate_exact_size(vec2(card_width, height), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                ui.painter().rect_filled(rect, 4.0, palette.surface);
+                let inline =
+                    thumbnail.map(|(chat, id, bytes)| thumbnail_uri(ui.ctx(), chat, id, bytes));
+                let full = path.map(|path| crate::util::image_uri(path));
+                if let Some(uri) = &full {
+                    crate::image_cache::touch(ui.ctx(), uri);
+                }
+                // Keep the inline JPEG while the full-size image is decoding.
+                let full_ready = full.as_ref().is_some_and(|uri| {
+                    matches!(
+                        ui.ctx().try_load_texture(
+                            uri,
+                            egui::TextureOptions::LINEAR,
+                            egui::load::SizeHint::default()
+                        ),
+                        Ok(egui::load::TexturePoll::Ready { .. })
+                    )
+                });
+                if let Some(uri) = full.filter(|_| full_ready).or(inline) {
+                    let aspect = w as f32 / h as f32;
+                    let target = rect.width() / rect.height();
+                    let uv = if aspect > target {
+                        let half = target / aspect * 0.5;
+                        Rect::from_min_max(pos2(0.5 - half, 0.0), pos2(0.5 + half, 1.0))
+                    } else {
+                        let half = aspect / target * 0.5;
+                        Rect::from_min_max(pos2(0.0, 0.5 - half), pos2(1.0, 0.5 + half))
+                    };
+                    egui::Image::new(uri)
+                        .maintain_aspect_ratio(false)
+                        .uv(uv)
+                        .fit_to_exact_size(rect.size())
+                        .corner_radius(4.0)
+                        .paint_at(ui, rect);
+                }
+                if video {
+                    let center = rect.center();
+                    ui.painter()
+                        .circle_filled(center, 24.0, Color32::from_black_alpha(100));
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![
+                            center + vec2(-7.0, -13.0),
+                            center + vec2(-7.0, 13.0),
+                            center + vec2(13.0, 0.0),
+                        ],
+                        Color32::WHITE,
+                        Stroke::NONE,
+                    ));
+                }
+            }
+        }
+        Frame::new().inner_margin(Margin::same(8)).show(ui, |ui| {
+            ui.set_width((card_width - 16.0).max(0.0));
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for (text, font, color, lines) in [
+                (
+                    preview.title.as_deref(),
+                    theme::semibold(13.5),
+                    palette.text,
+                    2,
+                ),
+                (
+                    preview.description.as_deref(),
+                    theme::regular(12.5),
+                    palette.secondary,
+                    3,
+                ),
+            ] {
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    let line = widgets::line(ui, text, font, color, ui.available_width(), lines);
+                    let (rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
+                    line.paint(ui, rect.min, color);
+                }
+            }
+            let domain = reqwest::Url::parse(&preview.url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .unwrap_or_default();
+            let line = widgets::line(
+                ui,
+                &domain,
+                theme::regular(12.0),
+                palette.dim,
+                ui.available_width(),
+                1,
+            );
+            let (rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
+            line.paint(ui, rect.min, palette.dim);
+        });
+    })
+    .response
+    .rect
 }
 
 /// The inside of a link preview card, a bubble's or the composer's: a
 /// 64-point thumbnail (from `thumbnail`'s chat, image id and JPEG), then the
 /// title, up to two lines of description and the domain, `card_width` wide.
 /// Returns where it was laid out.
-fn preview_layout(
+fn composer_preview_layout(
     ui: &mut egui::Ui,
     palette: &Palette,
     preview: &LinkPreview,
@@ -11792,6 +11995,162 @@ fn chat_of(chat: &ChatId) -> &str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn link_preview_puts_a_large_picture_above_its_caption() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let preview = LinkPreview {
+            video: false,
+            image: None,
+            url: "https://example.com/article".into(),
+            title: Some("An article with a landscape picture".into()),
+            description: Some("Its description belongs below the picture.".into()),
+        };
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(300, 200)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let mut card = Rect::NOTHING;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            card = preview_layout(
+                ui,
+                &Palette::dark(),
+                &preview,
+                Some(("synthetic", "article", jpeg.get_ref())),
+                300.0,
+            );
+        });
+        output.textures_delta.clear();
+        assert!(card.height() > 240.0, "large picture and caption: {card:?}");
+        assert!(
+            card.width() <= 301.0,
+            "preview stays inside the bubble: {card:?}"
+        );
+    }
+
+    #[test]
+    fn link_preview_video_posters_are_square_and_captioned_below_in_both_directions() {
+        for width in [180.0, 240.0] {
+            for layout in [
+                Layout::top_down(Align::Min),
+                Layout::right_to_left(Align::Min),
+            ] {
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx);
+                let preview = LinkPreview {
+                    url: "https://www.instagram.com/reel/synthetic/".into(),
+                    title: Some(
+                        "Preview title that wraps over several lines in a narrow bubble".into(),
+                    ),
+                    description: None,
+                    video: false,
+                    image: None,
+                };
+                let mut jpeg = std::io::Cursor::new(Vec::new());
+                image::RgbImage::new(300, 200)
+                    .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+                    .unwrap();
+                let mut card = Rect::NOTHING;
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.with_layout(layout, |ui| {
+                        card = preview_layout(
+                            ui,
+                            &Palette::dark(),
+                            &preview,
+                            Some(("synthetic", "reel", jpeg.get_ref())),
+                            width,
+                        );
+                    });
+                });
+                output.textures_delta.clear();
+                let play = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Path(path)
+                            if path.points.len() == 3 && path.fill == Color32::WHITE =>
+                        {
+                            Some(path)
+                        }
+                        _ => None,
+                    })
+                    .expect("a reel has a play overlay");
+                assert!(
+                    (play.points[0].y + 13.0 - card.top() - width / 2.0).abs() < 1.0,
+                    "the play button is centered on a square poster"
+                );
+                let title = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text)
+                            if text.galley.job.text.starts_with("Preview title") =>
+                        {
+                            Some(text)
+                        }
+                        _ => None,
+                    })
+                    .expect("preview caption");
+                assert!(
+                    title.pos.y >= card.top() + width,
+                    "caption sits below the image"
+                );
+                assert!(
+                    card.width() <= width + 1.0,
+                    "narrow/own previews never overflow"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn link_preview_site_icons_stay_compact_and_received_pictures_download_once() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut preview = LinkPreview {
+            url: "https://example.com".into(),
+            title: Some("Site".into()),
+            description: None,
+            video: false,
+            image: None,
+        };
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(72, 72)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        assert!(
+            !large_preview(&preview, Some(jpeg.get_ref())),
+            "a small site icon is not a media poster"
+        );
+        preview.image = Some(Box::new(media(Some(640), Some(640))));
+        with_still_view(|view| {
+            for state in [
+                MediaState::Idle,
+                MediaState::Downloading,
+                MediaState::Failed("Expired".into()),
+            ] {
+                preview.image.as_mut().unwrap().state = state.clone();
+                let row = message(Content::Text {
+                    text: preview.url.clone(),
+                    preview: Some(preview.clone()),
+                });
+                let mut actions = Vec::new();
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    preview_card(ui, view, &row, &preview, 240.0, &mut actions);
+                });
+                output.textures_delta.clear();
+                assert_eq!(
+                    actions
+                        .iter()
+                        .filter(|action| matches!(action, Action::Download { .. }))
+                        .count(),
+                    usize::from(matches!(state, MediaState::Idle)),
+                    "only a visible idle preview requests its image"
+                );
+            }
+        });
+    }
+
     /// Glass buttons leave the name no room in a narrow header (#626).
     #[test]
     fn a_vibrant_header_folds_its_buttons_rather_than_cover_the_name() {

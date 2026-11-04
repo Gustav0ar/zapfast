@@ -686,6 +686,8 @@ pub fn populate(app: &mut App) {
                 Content::Text {
                     text: "btw I made my own Spotify app from scratch! https://spotifast.rocks/".into(),
                     preview: Some(LinkPreview {
+                video: false,
+                image: None,
                         url: "https://spotifast.rocks/".into(),
                         title: Some("spotifast.rocks".into()),
                         description: Some("Spotify, native and fast. A lightweight Spotify client written in Rust with egui.".into()),
@@ -1336,6 +1338,72 @@ fn short_chat_sample(app: &mut App) {
     conversation.messages.drain(..keep);
     conversation.complete = true;
     app.open_chat = Some(id.into());
+    app.typing.clear();
+    app.scroll_to_bottom = true;
+}
+
+/// Offline examples of a reel poster, a full thumbnail without an inline
+/// JPEG, and a landscape article preview. All pictures are bundled stock.
+fn social_previews_sample(app: &mut App, only: Option<usize>) {
+    let chat = SAMPLES[0].id;
+    let examples = [
+        (
+            "https://www.instagram.com/reel/demo/",
+            "A rocket launch on Instagram",
+            "Watch the launch from beside the pad.",
+            stock::LAUNCH,
+            true,
+        ),
+        (
+            "https://www.facebook.com/share/r/demo/",
+            "A spacewalk | Reel",
+            "A view from outside the station.",
+            stock::SPACEWALK,
+            false,
+        ),
+        (
+            "https://example.com/launch",
+            "A launch over the water",
+            "The launch leaves a bright trail across the evening sky. A landscape article keeps the whole picture.",
+            stock::DUSK,
+            true,
+        ),
+    ];
+    let messages = examples
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| only.is_none_or(|only| *i == only))
+        .map(|(i, (url, title, description, photo, inline))| {
+            let mut row = message(
+                chat,
+                &format!("social-preview-{i}"),
+                i == 2,
+                crate::util::now() - 300 + i as i64 * 60,
+                Content::Text {
+                    text: url.into(),
+                    preview: Some(LinkPreview {
+                        url: url.into(),
+                        title: Some(title.into()),
+                        description: Some(description.into()),
+                        video: i < 2,
+                        image: Some(Box::new(Media {
+                            mime: "image/jpeg".into(),
+                            size: photo.bytes.len() as u64,
+                            width: Some(photo.width),
+                            height: Some(photo.height),
+                            album: None,
+                            path: Some(stock::save_photo(&app.dirs.media_cache_dir(), photo)),
+                            state: Default::default(),
+                        })),
+                    }),
+                },
+            );
+            row.thumbnail = inline.then(|| stock::thumbnail(photo));
+            row
+        })
+        .collect();
+    app.conversations.get_mut(chat).unwrap().messages = messages;
+    app.open_chat = Some(chat.into());
     app.typing.clear();
     app.scroll_to_bottom = true;
 }
@@ -2018,6 +2086,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
     };
     for part in page.split(',').map(str::trim) {
         match part {
+            "social-previews" => social_previews_sample(app, None),
+            "instagram-preview" => social_previews_sample(app, Some(0)),
+            "facebook-preview" => social_previews_sample(app, Some(1)),
+            "article-preview" => social_previews_sample(app, Some(2)),
             "history-date" => history_date_sample(app),
             "chat" | "" => {}
             "blocked" | "blocked-contacts" | "block-confirm" => {
@@ -3473,6 +3545,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     state: if part == "link-preview" {
                         crate::app::LinkPreviewState::Ready(crate::model::ComposedPreview {
                             preview: LinkPreview {
+                video: false,
+                image: None,
                                 url: LINK.to_owned(),
                                 title: Some("spotifast.rocks".into()),
                                 description: Some(
@@ -9794,6 +9868,11 @@ mod tests {
             "typing",
             "composer-tools",
             "link-preview",
+            "social-previews",
+            "instagram-preview",
+            "facebook-preview",
+            "article-preview",
+            "social-previews,light",
             "link-preview,light",
             "link-preview-loading",
             "mention",
@@ -20037,6 +20116,8 @@ mod tests {
                 Content::Text {
                     text: "Text below a card".into(),
                     preview: (kind == "preview").then(|| LinkPreview {
+                        video: false,
+                        image: None,
                         url: "https://example.com/selection-fixture".into(),
                         title: Some("Fixture preview".into()),
                         description: None,

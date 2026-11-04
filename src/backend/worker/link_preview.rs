@@ -6,6 +6,90 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::model::{ComposedPreview, LinkPreview};
+use whatsapp_rust::download::{DownloadParams, MediaType};
+use whatsapp_rust::prelude::{MessageExt, wa};
+
+impl super::Worker {
+    /// Recover preview metadata from retained protobufs without rederiving
+    /// other message kinds or overwriting edited text and downloaded files.
+    pub(super) fn backfill_link_previews(&mut self) {
+        const KEY: &str = "link_preview_images_v1";
+        if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
+            return;
+        }
+        let Ok(rows) = self.archive.rows_with_raw() else {
+            return;
+        };
+        let mut complete = true;
+        for (chat, id, raw) in rows {
+            use whatsapp_rust::waproto::buffa::Message as _;
+            let Ok(raw) = wa::Message::decode_from_slice(&raw) else {
+                continue;
+            };
+            if !raw.get_base_message().extended_text_message.is_set() {
+                continue;
+            }
+            let Ok(Some(existing)) = self.archive.message(&chat, &id) else {
+                complete = false;
+                continue;
+            };
+            if existing.edited || !matches!(existing.content, crate::model::Content::Text { .. }) {
+                continue;
+            }
+            let Some(mut content) = super::classify(&raw) else {
+                continue;
+            };
+            if !matches!(
+                content,
+                crate::model::Content::Text {
+                    preview: Some(_),
+                    ..
+                }
+            ) {
+                continue;
+            }
+            content.keep_local_paths(&existing.content);
+            let thumbnail = existing
+                .thumbnail
+                .or_else(|| super::thumbnail_of(raw.get_base_message()));
+            if self
+                .archive
+                .set_derived(
+                    &chat,
+                    &id,
+                    &content,
+                    &existing.mentions,
+                    thumbnail.as_deref(),
+                    existing.forwarded,
+                )
+                .is_err()
+            {
+                complete = false;
+            }
+        }
+        if complete {
+            let _ = self.archive.set_meta(KEY, "1");
+        }
+    }
+}
+
+/// Use the protocol library to download and verify WhatsApp's encrypted link
+/// picture, including messages with no small inline JPEG at all.
+pub(super) fn picture(text: &wa::message::ExtendedTextMessage) -> Option<DownloadParams> {
+    let path = text
+        .thumbnail_direct_path
+        .as_deref()
+        .filter(|path| !path.is_empty())?;
+    DownloadParams::encrypted(
+        path,
+        text.media_key.as_deref()?,
+        text.thumbnail_sha256.as_deref()?,
+        text.thumbnail_enc_sha256.as_deref()?,
+        0,
+        MediaType::LinkThumbnail,
+    )
+    .ok()
+}
 
 const USER_AGENT: &str = concat!("ZapFast/", env!("CARGO_PKG_VERSION"));
 /// Page and picture together.
@@ -28,6 +112,7 @@ const DESCRIPTION_CHARS: usize = 600;
 pub(super) struct PageMeta {
     pub title: Option<String>,
     pub description: Option<String>,
+    pub video: bool,
     /// Already resolved against the page's address; always http or https.
     pub image: Option<String>,
 }
@@ -98,6 +183,8 @@ pub(super) fn parse_page(html: &str, base: &reqwest::Url) -> PageMeta {
     PageMeta {
         title,
         description,
+        video: first(&["og:type"], 80)
+            .is_some_and(|kind| kind == "video" || kind.starts_with("video.")),
         image,
     }
 }
@@ -512,6 +599,8 @@ async fn fetch_inner(url: String) -> Option<ComposedPreview> {
     };
     Some(ComposedPreview {
         preview: LinkPreview {
+            video: meta.video,
+            image: None,
             url: requested,
             title: meta.title,
             description: meta.description,
@@ -544,6 +633,36 @@ async fn fetch_image(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    #[test]
+    fn link_preview_download_uses_link_thumbnail_keys_and_hashes() {
+        use whatsapp_rust::wacore::download::Downloadable;
+        let mut text = wa::message::ExtendedTextMessage::default();
+        text.thumbnail_direct_path = Some("/v/t62/synthetic".into());
+        text.media_key = Some(vec![1; 32]);
+        text.thumbnail_sha256 = Some(vec![2; 32]);
+        text.thumbnail_enc_sha256 = Some(vec![3; 32]);
+        let full = picture(&text).expect("valid encrypted picture");
+        assert_eq!(full.app_info(), MediaType::LinkThumbnail);
+        assert_eq!(full.direct_path(), text.thumbnail_direct_path.as_deref());
+        assert_eq!(full.media_key(), text.media_key.as_deref());
+        assert_eq!(full.file_sha256(), text.thumbnail_sha256.as_deref());
+        assert_eq!(full.file_enc_sha256(), text.thumbnail_enc_sha256.as_deref());
+        text.media_key = Some(vec![1; 31]);
+        assert!(
+            picture(&text).is_none(),
+            "invalid keys never reach the downloader"
+        );
+    }
+
+    #[test]
+    fn link_preview_recognizes_open_graph_video_metadata() {
+        let url = reqwest::Url::parse("https://example.com/clip").unwrap();
+        let meta = parse_page("<meta property='og:type' content='video.other'>", &url);
+        assert!(meta.video);
+        let article = parse_page("<meta property='og:type' content='article'>", &url);
+        assert!(!article.video);
+    }
 
     /// Every `&` here looks for a `;` that never comes; the look is bounded,
     /// so the page decodes in linear time.

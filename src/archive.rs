@@ -6568,6 +6568,8 @@ mod media_path_tests {
                 Content::Text {
                     text: "look".into(),
                     preview: Some(crate::model::LinkPreview {
+                        video: false,
+                        image: None,
                         url: "https://spotifast.rocks/".into(),
                         title: None,
                         description: None,

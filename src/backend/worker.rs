@@ -1093,6 +1093,7 @@ pub async fn run(
     worker.backfill_hd_copies();
     worker.backfill_group_status_mentions();
     worker.backfill_interactive();
+    worker.backfill_link_previews();
     worker.adopt_broadcast_lists();
     worker.relocate_media();
     discard_attachment_staging(&worker.dirs.media_cache_dir());
@@ -10222,6 +10223,12 @@ impl Worker {
                     },
                     None,
                 )
+            } else if let Some(picture) = base
+                .extended_text_message
+                .as_option()
+                .and_then(link_preview::picture)
+            {
+                (Box::new(picture), "image/jpeg".to_owned(), None)
             } else {
                 self.downloaded(
                     chat,
@@ -10275,6 +10282,7 @@ impl Worker {
             (Some(jid), Some(row)) if jid.is_group() => Self::jid_of(&row.sender),
             _ => None,
         };
+        let link_picture = base.extended_text_message.is_set();
         let mut fresh_base = base;
         let mut refreshed = move |direct: String| -> Option<Box<dyn Downloadable>> {
             if let Some(media) = fresh_base.image_message.as_option_mut() {
@@ -10318,7 +10326,13 @@ impl Worker {
             }
             None
         };
-        let dir = self.download_dir(&chat);
+        // Preview pictures belong in the account cache, never the reader's
+        // attachment export folder. Expired ones retain their inline poster.
+        let dir = if link_picture {
+            self.dirs.media_cache_dir()
+        } else {
+            self.download_dir(&chat)
+        };
         let cache = self.dirs.media_cache_dir();
         // In the reader's own folder a document keeps the name it was sent
         // with (#363); the cache keeps names unique by message.
@@ -12455,7 +12469,11 @@ fn attach_preview(
         extended.thumbnail_width = size.map(|(width, _)| width);
         extended.thumbnail_height = size.map(|(_, height)| height);
     }
-    extended.preview_type = Some(PreviewType::NONE);
+    extended.preview_type = Some(if preview.preview.is_video() {
+        PreviewType::VIDEO
+    } else {
+        PreviewType::NONE
+    });
     message.extended_text_message = MessageField::some(extended);
 }
 
@@ -12782,11 +12800,21 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
         let preview = base.extended_text_message.as_option().and_then(|extended| {
             let title = non_empty(&extended.title);
             let description = non_empty(&extended.description);
+            let image = link_preview::picture(extended).map(|_| {
+                let mut image = media(
+                    None,
+                    None,
+                    extended.thumbnail_width,
+                    extended.thumbnail_height,
+                );
+                image.mime = "image/jpeg".into();
+                Box::new(image)
+            });
             let has_picture = extended
                 .jpeg_thumbnail
                 .as_ref()
                 .is_some_and(|bytes| !bytes.is_empty());
-            if title.is_none() && description.is_none() && !has_picture {
+            if title.is_none() && description.is_none() && !has_picture && image.is_none() {
                 return None;
             }
             let url = non_empty(&extended.matched_text)
@@ -12795,6 +12823,9 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
                     crate::safety::first_link(text).and_then(|url| crate::safety::preview_url(&url))
                 })?;
             Some(LinkPreview {
+                video: extended.preview_type
+                    == Some(wa::message::extended_text_message::PreviewType::VIDEO),
+                image,
                 url,
                 title,
                 description,
@@ -17934,6 +17965,88 @@ mod tests {
         assert_eq!(mentioned_of(&message), vec!["123456@lid".to_owned()]);
     }
 
+    fn full_link_preview_fixture() -> wa::Message {
+        let mut text = wa::message::ExtendedTextMessage::default();
+        text.text = Some("https://www.facebook.com/share/r/example/".into());
+        text.matched_text = text.text.clone();
+        text.title = Some("A shared reel".into());
+        text.thumbnail_direct_path = Some("/v/t62/example".into());
+        text.thumbnail_sha256 = Some(vec![1; 32]);
+        text.thumbnail_enc_sha256 = Some(vec![2; 32]);
+        text.media_key = Some(vec![3; 32]);
+        text.thumbnail_width = Some(640);
+        text.thumbnail_height = Some(640);
+        let mut raw = wa::Message::default();
+        raw.extended_text_message = MessageField::some(text);
+        raw
+    }
+
+    #[test]
+    fn link_preview_without_inline_jpeg_keeps_its_downloadable_thumbnail() {
+        let raw = full_link_preview_fixture();
+        let content = classify(&raw).expect("link message");
+        let image = content
+            .media()
+            .expect("WhatsApp's full preview image must be downloadable");
+        assert_eq!((image.width, image.height), (Some(640), Some(640)));
+        assert_eq!(
+            thumbnail_of(&raw),
+            None,
+            "the full picture does not need an inline JPEG"
+        );
+    }
+
+    #[test]
+    fn link_preview_backfill_recovers_old_previews_and_keeps_edits_and_files() {
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        let chat = "200@s.whatsapp.net";
+        worker.archive.ensure_chat(chat, "Synthetic").unwrap();
+        let raw = full_link_preview_fixture();
+        for id in ["old-preview", "edited", "downloaded"] {
+            let mut row = crate::archive::tests::message(chat, id, 1, false);
+            row.content = if id == "downloaded" {
+                classify(&raw).unwrap()
+            } else {
+                Content::text("An existing message")
+            };
+            row.edited = id == "edited";
+            if let Some(media) = row.content.media_mut() {
+                media.path = Some("cached-preview.jpg".into());
+            }
+            worker
+                .archive
+                .insert_message(&row, Some(&raw.encode_to_vec()))
+                .unwrap();
+        }
+        worker.backfill_link_previews();
+        let old = worker
+            .archive
+            .message(chat, "old-preview")
+            .unwrap()
+            .unwrap();
+        assert!(
+            old.content.media().is_some(),
+            "the retained protocol recovers the image"
+        );
+        let edited = worker.archive.message(chat, "edited").unwrap().unwrap();
+        assert_eq!(edited.content, Content::text("An existing message"));
+        let downloaded = worker.archive.message(chat, "downloaded").unwrap().unwrap();
+        assert_eq!(
+            downloaded.content.media().unwrap().path.as_deref(),
+            Some(std::path::Path::new("cached-preview.jpg"))
+        );
+        worker.backfill_link_previews();
+        assert_eq!(
+            worker
+                .archive
+                .message(chat, "old-preview")
+                .unwrap()
+                .unwrap()
+                .content,
+            old.content
+        );
+    }
+
     fn composed_preview() -> crate::model::ComposedPreview {
         let mut jpeg = Vec::new();
         image::RgbImage::new(6, 4)
@@ -17944,6 +18057,8 @@ mod tests {
             .expect("jpeg");
         crate::model::ComposedPreview {
             preview: LinkPreview {
+                video: false,
+                image: None,
                 url: "https://ex.com/a".into(),
                 title: Some("Example".into()),
                 description: Some("An example page".into()),
