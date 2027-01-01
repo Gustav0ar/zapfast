@@ -30,8 +30,8 @@ RAM, compared with 1.13 GB for WhatsApp Web and its Chromium processes.
   restart, and older messages are fetched from your phone as you scroll.
 - **Sends common message types.** Send formatted text, replies, edits,
   reactions, forwards, pictures, files, stickers, GIFs, and recorded voice
-  messages. You can add captions to attachments and send one photo or
-  video as a WhatsApp view-once message.
+  messages. You can add captions to attachments and send a photo, MP4 video
+  or voice recording for one-time viewing or listening.
 - **Makes calls.** Place and answer one-to-one voice and video calls, with
   mute, camera and a choice of microphone, speaker and camera, and see every
   call, group calls included, in its chat and on the Calls page.
@@ -66,7 +66,7 @@ Feature requests can be discussed within the project's
 [product boundaries](https://github.com/crmne/zapfast/blob/main/CONTRIBUTING.md#before-opening-an-issue).
 ZapFast does not currently support:
 
-- Creating call links and screen sharing; status posts, creating new
+- Sharing your own screen in a group call (one-to-one calls can share it, and you can see a screen anyone shares), and creating call links; status posts, creating new
   communities, and publishing to channels. Group calls work, as an experiment
   (see the guide).
 - Playing videos outside the supported H.264 MP4 format in the app; they open

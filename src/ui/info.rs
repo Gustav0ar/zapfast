@@ -5,7 +5,7 @@
 //! room, the list steps aside. In the narrow window mode it is a page of its
 //! own over the chat, with Back.
 
-use egui::{Align, Align2, Color32, CornerRadius, Frame, Margin, Rect, Sense, Stroke, Vec2};
+use egui::{Align, Align2, Color32, CornerRadius, Frame, Margin, Rect, Sense, Vec2};
 use egui::{pos2, vec2};
 
 use crate::app::{App, InfoFocus};
@@ -42,6 +42,7 @@ const RESET_LINK_STOP: u8 = 15;
 const VIEW_MEMBERS_STOP: u8 = 16;
 const READ_MORE_STOP: u8 = 17;
 const MEMBER_SEARCH_STOP: u8 = 18;
+pub(crate) const MEMBER_TAG_STOP: u8 = 19;
 const TAB_STOP: u8 = 20;
 const LEAVE_STOP: u8 = 30;
 const RETRY_STOP: u8 = 31;
@@ -225,8 +226,13 @@ fn header(
     let bottom = chat_header
         .filter(|chat| (chat.top() - top).abs() < 1.0)
         .map_or(frame.bottom(), |chat| chat.bottom());
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(header_edge_id(), bottom));
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            header_rect_id(),
+            Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=bottom),
+        );
+    });
     let short = bottom - ui.cursor().top();
     if short > 0.0 {
         ui.add_space(short);
@@ -239,13 +245,14 @@ fn header(
         ui.painter().rect_filled(
             Rect::from_x_y_ranges(ui.max_rect().x_range(), (bottom - 1.0)..=bottom),
             0.0,
-            palette.outline,
+            palette.hairline(),
         );
     }
 }
 
-/// Where the pane header's edge was last drawn, for layout tests.
-pub(crate) fn header_edge_id() -> egui::Id {
+/// The bounds used for the pane header's divider in layout tests.
+#[cfg(test)]
+pub(crate) fn header_rect_id() -> egui::Id {
     egui::Id::unique("info-header-edge")
 }
 
@@ -374,10 +381,10 @@ fn overview(app: &mut App, ui: &mut egui::Ui, id: &str, overlay: bool) {
 
 /// Opens a profile picture in the image viewer. It belongs to no message, so
 /// the viewer has no album of a chat to browse from it.
-fn view_photo(picture: &std::path::Path) -> Action {
+fn view_photo(picture: &std::path::Path, source_chat: Option<&str>) -> Action {
     Action::PreviewImage {
         path: picture.to_path_buf(),
-        chat: String::new(),
+        chat: source_chat.unwrap_or_default().to_owned(),
         message: String::new(),
         card: None,
     }
@@ -391,7 +398,9 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
     let name = shown.name.as_str();
     // The photo takes the panel's width, up to a portrait size.
     let photo = (ui.available_width() * 0.55).clamp(120.0, 200.0);
-    let picture = app.avatar_full(id).or_else(|| app.avatar(id));
+    let (full, small) = app.avatar_sizes(id);
+    let drawn = widgets::ready_picture(ui, photo, full.clone(), small.clone());
+    let picture = full.or(small);
     let mine = app.me.as_deref() == Some(id);
     let editable = shown.phone.is_some() && !mine;
     // Saving or cancelling leaves the editor buffer checked out.
@@ -400,22 +409,42 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
     let mut leave = false;
     // A group's name and photo, when WhatsApp lets us change them. Nothing is
     // offered while a change is on its way.
+    // For a Community Announcements group ("Community info"), renaming targets
+    // the parent Community JID via EditCommunityInfo rather than the
+    // Announcements subgroup JID (which WhatsApp rejects).
+    let announcements_community = app
+        .chat(id)
+        .filter(|chat| app.is_community_announcements(chat))
+        .and_then(|chat| app.community_of_chat(chat))
+        .map(|community| community.id.clone());
     let saving = app.group_saving.contains(id);
-    let group_editable = shown.can_edit_info && !saving;
+    let group_editable = announcements_community.is_none() && shown.can_edit_info && !saving;
+    let community_editable = announcements_community
+        .as_deref()
+        .is_some_and(|cid| app.can_manage_community(cid) && !app.community_ui.busy);
     let mut renaming = app.group_name_edit.take().filter(|_| group_editable);
     let mut group_action = None;
     ui.vertical_centered(|ui| {
         if group_editable {
-            group_action = group_photo(app, ui, name, id, photo, picture.as_deref());
+            group_action = group_photo(
+                app,
+                ui,
+                name,
+                id,
+                photo,
+                drawn.as_deref(),
+                picture.as_deref(),
+            );
         } else if let Some(picture) = picture.as_deref() {
             let label = crate::i18n::gettext(app.locale, "View photo");
-            if widgets::clickable_avatar(ui, &palette, name, id, photo, Some(picture), &label)
+            if widgets::clickable_avatar(ui, &palette, name, id, photo, drawn.as_deref(), &label)
                 .tab_stop(Stop::InfoControl(PHOTO_STOP))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .bidi_hover_text(label.as_ref())
                 .clicked()
             {
-                app.actions.push(view_photo(picture));
+                let action = view_photo(picture, app.chat(id).map(|chat| chat.id.as_str()));
+                app.actions.push(action);
             }
         } else {
             widgets::avatar(ui, &palette, name, id, photo, None);
@@ -438,8 +467,12 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
                 Some(false) => group_action = Some(Action::CloseGroupName),
                 None => {}
             }
-        } else if group_editable {
-            let edit = crate::i18n::gettext(app.locale, "Edit group name");
+        } else if group_editable || community_editable {
+            let edit = if announcements_community.is_some() {
+                crate::i18n::gettext(app.locale, "Edit community info")
+            } else {
+                crate::i18n::gettext(app.locale, "Edit group name")
+            };
             // Center the name and its pencil together.
             let button = 15.0 + 12.0;
             let spacing = ui.spacing().item_spacing.x;
@@ -471,18 +504,24 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
                 ui.ctx()
                     .data_mut(|data| data.insert_temp(group_name_button_id(), pencil.rect));
                 if pencil.clicked() {
-                    // The field appears next frame; egui keeps a focus
-                    // request that long.
-                    ui.memory_mut(|memory| memory.request_focus(group_name_field_id()));
-                    // An unnamed group starts empty rather than from its
-                    // members' summary, the title `chat_title` falls back to.
-                    let unnamed = shown.subject.trim().is_empty()
-                        || (shown.subject == "Group" && !shown.subject_known);
-                    group_action = Some(Action::EditGroupName(if unnamed {
-                        String::new()
+                    if let Some(community_id) = &announcements_community {
+                        group_action = Some(Action::ShowDialog(
+                            crate::model::Dialog::EditCommunityInfo(community_id.clone()),
+                        ));
                     } else {
-                        shown.subject.clone()
-                    }));
+                        // The field appears next frame; egui keeps a focus
+                        // request that long.
+                        ui.memory_mut(|memory| memory.request_focus(group_name_field_id()));
+                        // An unnamed group starts empty rather than from its
+                        // members' summary, the title `chat_title` falls back to.
+                        let unnamed = shown.subject.trim().is_empty()
+                            || (shown.subject == "Group" && !shown.subject_known);
+                        group_action = Some(Action::EditGroupName(if unnamed {
+                            String::new()
+                        } else {
+                            shown.subject.clone()
+                        }));
+                    }
                 }
             });
         } else if let Some((first, last)) = editing.as_mut() {
@@ -1133,10 +1172,20 @@ impl MemberPicks {
                 },
             });
         }
-        if let Some(member) = self.open
-            && Some(member.as_str()) != app.me.as_deref()
-        {
-            app.actions.push(Action::OpenMember(member));
+        if let Some(member) = self.open {
+            let ours = app.our_ids();
+            if !ours.contains(&member.as_str()) {
+                app.actions.push(Action::OpenMember(member));
+            } else if let Some(group) = app.chat(chat)
+                && group.editable_member_tag_owner(&ours) == Some(member.as_str())
+                && !app.member_tag_saving.contains(chat)
+            {
+                let draft = group.member_tag(&member).unwrap_or_default().to_owned();
+                app.actions.push(Action::ShowDialog(Dialog::EditMemberTag {
+                    chat: chat.to_owned(),
+                    draft,
+                }));
+            }
         }
     }
 }
@@ -1167,6 +1216,7 @@ impl MemberRoles {
 fn member_row(
     app: &mut App,
     ui: &mut egui::Ui,
+    chat: &str,
     shared: &MemberRoles,
     member: &str,
     name: &str,
@@ -1175,13 +1225,14 @@ fn member_row(
     // Mirrored, the avatar and name start at the right and the menu button
     // sits at the left, the row's end.
     super::mirror::row(ui, |ui| {
-        member_row_ltr(app, ui, shared, member, name, picks);
+        member_row_ltr(app, ui, chat, shared, member, name, picks);
     });
 }
 
 fn member_row_ltr(
     app: &mut App,
     ui: &mut egui::Ui,
+    chat: &str,
     shared: &MemberRoles,
     member: &str,
     name: &str,
@@ -1279,19 +1330,49 @@ fn member_row_ltr(
             tag.paint(ui, pill.min + vec2(6.0, 2.0), palette.accent);
             end = pill.left() - 6.0;
         }
+        let tag = app.chat(chat).and_then(|group| group.member_tag(member));
+        let start = rect.left() + 34.0;
+        let width = (end - start).max(20.0);
+        let member_tag = tag.map(|tag| {
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_description(tag);
+            });
+            widgets::line(
+                ui,
+                tag,
+                theme::regular(11.5),
+                palette.secondary,
+                width * 0.4,
+                1,
+            )
+        });
+        let gap = 8.0;
+        let name_width = member_tag
+            .as_ref()
+            .map_or(width, |tag| width - tag.size().x - gap);
         let line = widgets::line(
             ui,
             name,
             theme::regular(13.0),
             palette.text,
-            (end - rect.left() - 34.0).max(20.0),
+            name_width.max(0.0),
             1,
         );
         line.paint(
             ui,
-            egui::pos2(rect.left() + 34.0, rect.center().y - line.size().y / 2.0),
+            pos2(start, rect.center().y - line.size().y / 2.0),
             palette.text,
         );
+        if let Some(tag) = member_tag {
+            tag.paint(
+                ui,
+                pos2(
+                    start + line.size().x + gap,
+                    rect.center().y - tag.size().y / 2.0,
+                ),
+                palette.secondary,
+            );
+        }
     }
     // The menu opens from its button or a right-click on the row.
     if let Some((more, _)) = &more {
@@ -1342,10 +1423,37 @@ fn members(app: &mut App, ui: &mut egui::Ui, shown: &Shown) {
     }
     let shared = MemberRoles::of(app, id);
     let mut picks = MemberPicks::default();
+    let tag_owner = app
+        .chat(id)
+        .and_then(|chat| chat.editable_member_tag_owner(&app.our_ids()))
+        .map(str::to_owned);
+    let tag_saving = app.member_tag_saving.contains(id);
+    let locale = app.locale;
+    // Our member row can be outside the virtualized list.
+    if let Some(owner) = &tag_owner {
+        let has_tag = app
+            .chat(id)
+            .and_then(|chat| chat.member_tag(owner))
+            .is_some();
+        let label = if has_tag {
+            crate::i18n::gettext(locale, "Edit member tag")
+        } else {
+            crate::i18n::gettext(locale, "Add member tag")
+        };
+        if ui
+            .add_enabled_ui(!tag_saving, |ui| {
+                nav_row(app, ui, Icon::Pencil, &label, MEMBER_TAG_STOP)
+            })
+            .inner
+            .clicked()
+        {
+            picks.open = Some(owner.clone());
+        }
+    }
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (member, name) in members.rows.iter().take(MEMBERS_SHOWN) {
-            member_row(app, ui, &shared, member, name, &mut picks);
+            member_row(app, ui, id, &shared, member, name, &mut picks);
         }
     });
     let more = members.rows.len().saturating_sub(MEMBERS_SHOWN);
@@ -1457,7 +1565,7 @@ fn members_view(app: &mut App, ui: &mut egui::Ui, chat: &str) {
                     .show(ui, |ui| {
                         for position in range {
                             let (member, name) = members.row(position);
-                            member_row(app, ui, &shared, member, name, &mut picks);
+                            member_row(app, ui, chat, &shared, member, name, &mut picks);
                         }
                     });
             });
@@ -1775,11 +1883,8 @@ fn media_view(app: &mut App, ui: &mut egui::Ui, chat: &str, tab: MediaTab, overl
                 }
             });
         });
-    ui.painter().hline(
-        ui.max_rect().x_range(),
-        ui.cursor().top(),
-        Stroke::new(1.0, palette.outline),
-    );
+    ui.painter()
+        .hline(ui.max_rect().x_range(), ui.cursor().top(), palette.edge());
     match shown {
         Some(media) => {
             let cut = match tab {
@@ -2116,7 +2221,7 @@ fn item_row_ltr(
         ui.painter().hline(
             left..=rect.right() - MARGIN,
             rect.bottom() - 0.5,
-            Stroke::new(1.0, palette.outline),
+            palette.edge(),
         );
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2187,7 +2292,7 @@ fn text_link(ui: &mut egui::Ui, palette: &theme::Palette, label: &str, stop: u8)
         if response.hovered() {
             let y = rect.bottom() - 1.0;
             ui.painter()
-                .hline(rect.x_range(), y, Stroke::new(1.0, palette.link));
+                .hline(rect.x_range(), y, egui::Stroke::new(1.0, palette.link));
         }
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2458,6 +2563,65 @@ fn permissions_view(app: &mut App, ui: &mut egui::Ui, chat: &str) {
                             changed = Some((*permission, members));
                         }
                     }
+                    use crate::group_admin::JoinRequests;
+                    let mut decision = None;
+                    match &app.join_requests {
+                        Some(JoinRequests::Loading(_)) => {
+                            crate::bidi::label(
+                                ui,
+                                crate::i18n::gettext(locale, "Loading join requests…").as_ref(),
+                            );
+                        }
+                        state => {
+                            let label = if state.is_some() {
+                                "Refresh join requests"
+                            } else {
+                                "View join requests"
+                            };
+                            if ui
+                                .button(crate::i18n::gettext(locale, label).as_ref())
+                                .clicked()
+                            {
+                                decision = Some(None);
+                            }
+                            if let Some(JoinRequests::Ready(rows)) = state {
+                                if rows.is_empty() {
+                                    crate::bidi::label(
+                                        ui,
+                                        crate::i18n::gettext(locale, "No pending requests")
+                                            .as_ref(),
+                                    );
+                                }
+                                for member in rows {
+                                    ui.push_id(member, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            crate::bidi::label(ui, app.display_name(member));
+                                            for (label, approve) in
+                                                [("Approve", true), ("Decline", false)]
+                                            {
+                                                if ui
+                                                    .button(
+                                                        crate::i18n::gettext(locale, label)
+                                                            .as_ref(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    decision =
+                                                        Some(Some((member.clone(), approve)));
+                                                }
+                                            }
+                                        })
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if let Some(decision) = decision {
+                        app.actions.push(Action::JoinRequests {
+                            chat: chat.to_owned(),
+                            decision,
+                        });
+                    }
                     if saving {
                         theme::text(
                             ui,
@@ -2619,11 +2783,12 @@ fn group_photo(
     name: &str,
     id: &str,
     size: f32,
+    drawn: Option<&std::path::Path>,
     picture: Option<&std::path::Path>,
 ) -> Option<Action> {
     let palette = app.palette;
     let label = crate::i18n::gettext(app.locale, "Change group photo");
-    let response = widgets::clickable_avatar(ui, &palette, name, id, size, picture, &label)
+    let response = widgets::clickable_avatar(ui, &palette, name, id, size, drawn, &label)
         .tab_stop(Stop::InfoControl(PHOTO_STOP))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .bidi_hover_text(label.as_ref());
@@ -2634,11 +2799,10 @@ fn group_photo(
     let remove = crate::i18n::gettext(app.locale, "Remove photo");
     let mut chosen = None;
     fastframe_ui::Menu::new().show(&response, |ui| {
-        // Only a photo that is there can be viewed or removed.
         if let Some(picture) = picture
             && super::menu::item(ui, Some(Icon::Eye), &view)
         {
-            chosen = Some(view_photo(picture));
+            chosen = Some(view_photo(picture, Some(id)));
         }
         if super::menu::item(ui, Some(Icon::Image), &change) {
             chosen = Some(Action::PickGroupPicture(id.to_owned()));
@@ -3139,12 +3303,13 @@ mod tests {
             chat,
             message,
             card,
-        } = super::view_photo(path)
+        } = super::view_photo(path, Some("1@s.whatsapp.net"))
         else {
             panic!("the viewer");
         };
         assert_eq!(shown, path);
-        assert!(chat.is_empty() && message.is_empty() && card.is_none());
+        assert_eq!(chat, "1@s.whatsapp.net");
+        assert!(message.is_empty() && card.is_none());
     }
 
     use super::domain;

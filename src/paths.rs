@@ -9,6 +9,17 @@ use directories::ProjectDirs;
 
 use crate::model::AccountId;
 
+/// The local preview launcher provides an absolute profile directory.
+/// Normal release builds never take this path.
+pub fn preview_root() -> Option<PathBuf> {
+    if !cfg!(feature = "demo") {
+        return None;
+    }
+    std::env::var_os("ZAPFAST_PREVIEW_PROFILE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 #[derive(Clone, Debug)]
 pub struct AppDirs {
     pub config: PathBuf,
@@ -22,6 +33,9 @@ impl AppDirs {
     /// The platform's folders, or the ones `ZAPFAST_CONFIG_DIR`,
     /// `ZAPFAST_STATE_DIR` and `ZAPFAST_CACHE_DIR` name (#1147).
     pub fn discover() -> Self {
+        if let Some(root) = preview_root() {
+            return Self::under(&root);
+        }
         Self::platform().with_overrides(|key| std::env::var_os(key))
     }
 

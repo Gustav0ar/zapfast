@@ -2,13 +2,46 @@
 
 use crate::{
     app::App,
-    backend::Command,
+    backend::{Command, Event, OlderOutcome},
     model::{Content, LastMessage, Message, Quoted, Reaction},
 };
 
 pub fn respond(app: &mut App) {
     for command in app.backend.take_demo_commands() {
         match command {
+            Command::PreviewInvite(target @ crate::model::InviteTarget::Message { .. }) => {
+                if let Some(invite) = app.invite.as_mut().filter(|invite| invite.target == target) {
+                    invite.state = crate::model::InviteState::Ready(crate::model::InviteInfo {
+                        id: "12345@g.us".into(),
+                        subject: "Weekend walkers".into(),
+                        description: Some("Meet us at the north gate on Saturday.".into()),
+                        members: Some(8),
+                        approval: false,
+                    });
+                }
+            }
+            // Demo chats contain their whole history. Finish the same requests
+            // as the worker so cancelling or retrying never leaves a spinner.
+            Command::FetchOlder { chat, .. }
+            | Command::RecoverHistory { chat, .. }
+            | Command::ReloadHistory { chat, .. } => {
+                app.backend.deliver_demo_event(Event::OlderFetched {
+                    chat,
+                    more: false,
+                    outcome: OlderOutcome::Empty,
+                });
+            }
+            Command::LoadChat {
+                chat,
+                before: Some(_),
+            } => {
+                app.backend.deliver_demo_event(Event::Messages {
+                    chat,
+                    messages: Vec::new(),
+                    older: true,
+                    complete: true,
+                });
+            }
             Command::SetArchived(chat, archived) => {
                 if let Some(shown) = app.chats.iter_mut().find(|shown| shown.id == chat) {
                     shown.archived = archived;
@@ -16,6 +49,25 @@ pub fn respond(app: &mut App) {
                         app.actions.push(crate::model::Action::CloseChat);
                     }
                 }
+            }
+            Command::PrepareAttachmentDrag { request, path } => {
+                // Offline demos inspect their synthetic files, never a user's account.
+                let result = path
+                    .canonicalize()
+                    .and_then(|path| {
+                        if path.metadata()?.is_file() {
+                            Ok(path)
+                        } else {
+                            Err(std::io::Error::other(
+                                "The attachment is not a regular file",
+                            ))
+                        }
+                    })
+                    .map_err(|error| error.to_string());
+                app.apply_demo_event(crate::backend::Event::PreparedAttachmentDrag {
+                    request,
+                    result,
+                });
             }
             Command::CreatePoll { chat, draft } => {
                 let state = crate::model::PollState {
@@ -69,6 +121,26 @@ pub fn respond(app: &mut App) {
                 }
                 app.poll_voting.remove(&(chat, message));
             }
+            // The failed article preview retries with its bundled full-size picture.
+            Command::Download {
+                chat,
+                message,
+                card: None,
+                manual: true,
+            } if chat == super::super::SAMPLES[0].id && message == "social-preview-2" => {
+                use super::super::stock;
+                let path = stock::save_photo(&app.dirs.media_cache_dir(), stock::DUSK);
+                app.backend
+                    .deliver_demo_event(crate::backend::Event::Media {
+                        chat,
+                        message,
+                        card: None,
+                        result: path
+                            .is_file()
+                            .then_some(path)
+                            .ok_or_else(|| "Expired".into()),
+                    });
+            }
             // No network offline: only the sample's own site has a card.
             Command::FetchLinkPreview { url } => {
                 let preview = link_preview(&url);
@@ -77,11 +149,13 @@ pub fn respond(app: &mut App) {
             Command::SendText {
                 chat,
                 text,
+                capitalize,
                 quoting,
                 mentions,
                 preview,
             } => {
                 let quoted = quoting.and_then(|id| quote(app, &chat, id));
+                let text = crate::capitalization::capitalize_message(text, capitalize);
                 let (content, thumbnail) = match preview {
                     Some(preview) => (
                         Content::Text {
@@ -105,27 +179,60 @@ pub fn respond(app: &mut App) {
                 append(app, row);
             }
             Command::InspectPicture { target, path } => {
-                let read = std::fs::read(&path)
+                let size = std::fs::read(&path)
                     .map_err(|error| error.to_string())
-                    .and_then(crate::backend::picture_edit::inspect);
-                match read {
-                    Ok(read) => {
-                        app.picture_edit =
-                            Some(crate::model::PictureEdit::of_file(target, path, read));
+                    .and_then(|bytes| crate::backend::picture_edit::inspect(&bytes));
+                match size {
+                    Ok((width, height)) => {
+                        app.picture_edit = Some(crate::model::PictureEdit::new(
+                            target,
+                            crate::model::PictureSource::File(path),
+                            width,
+                            height,
+                        ));
                     }
                     Err(error) => app.toast_error(error),
                 }
             }
-            Command::ApplyPictureEdit { target, origin } => {
+            Command::ApplyPictureEdit {
+                target,
+                source,
+                width,
+                height,
+                crop,
+                turns,
+                marks,
+                hd,
+            } => {
                 // The same work the worker would do, on this thread instead.
-                let result = crate::backend::picture_edit::write(
-                    &origin,
+                let written = crate::backend::picture_edit::write_marked(
+                    &source,
+                    (width, height),
+                    crop,
+                    turns,
+                    &marks,
+                    hd,
                     &app.dirs.media_cache_dir().join("edited"),
                 );
-                app.apply_backend_event(
-                    crate::backend::Event::PictureEdited { target, result },
-                    true,
-                );
+                match written {
+                    // Applied the same way the app applies it: only while that
+                    // attachment is still staged.
+                    Ok(path) => {
+                        if let Some(at) = app.staged_at(target) {
+                            app.pending[at].item = crate::app::Pending::File(path);
+                            if let Some(origin) = app.picture_applying.remove(&target) {
+                                app.picture_origins.insert(target, origin);
+                            }
+                        } else {
+                            app.picture_applying.remove(&target);
+                        }
+                    }
+                    Err(error) => {
+                        app.picture_applying.remove(&target);
+                        app.toast_error(error);
+                    }
+                }
+                app.picture_edit = None;
             }
             Command::SendSticker {
                 chat,
@@ -244,6 +351,7 @@ pub fn respond(app: &mut App) {
                 });
             }
             Command::SendVoice {
+                view_once: _,
                 chat,
                 samples,
                 quoting,
@@ -300,6 +408,18 @@ pub fn respond(app: &mut App) {
                 update_call(app, |call| call.speaker_muted = muted);
             }
             Command::SetCallCamera(on) => update_call(app, |call| call.camera_on = on),
+            // The camera gives way to the screen and comes back after it, as in a call.
+            Command::SetCallScreenShare(on) => update_call(app, |call| {
+                use std::sync::atomic::Ordering;
+                if on && !call.sharing_screen {
+                    call.video = true;
+                    CAMERA_BEFORE_SHARE.store(call.camera_on, Ordering::Relaxed);
+                    call.camera_on = false;
+                } else if !on && call.sharing_screen {
+                    call.camera_on = CAMERA_BEFORE_SHARE.swap(false, Ordering::Relaxed);
+                }
+                call.sharing_screen = on;
+            }),
             Command::AnswerCall => update_call(app, |call| {
                 call.phase = crate::calls::CallPhase::Active;
                 call.started = Some(std::time::Instant::now());
@@ -330,6 +450,9 @@ fn link_preview(url: &str) -> Option<crate::model::ComposedPreview> {
     url.contains("spotifast.rocks")
         .then(|| crate::model::ComposedPreview {
             preview: crate::model::LinkPreview {
+image_sha256: None,
+                video: false,
+                image: None,
                 url: url.to_owned(),
                 title: Some("spotifast.rocks".into()),
                 description: Some(
@@ -343,6 +466,10 @@ fn link_preview(url: &str) -> Option<crate::model::ComposedPreview> {
 
 /// Delivers the call on screen, changed by `change`, as the worker's next
 /// word on it.
+/// Whether the demo call's camera was on when its screen share began, to turn it back on after.
+static CAMERA_BEFORE_SHARE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(super) fn update_call(app: &mut App, change: impl FnOnce(&mut crate::calls::CallUpdate)) {
     let Some(mut call) = app.call.clone().filter(|call| call.phase.is_live()) else {
         return;
@@ -359,6 +486,8 @@ fn quote(app: &App, chat: &str, target: crate::model::ReplyTarget) -> Option<Quo
         .get(target.source_chat(chat))?
         .message(&target.id)?;
     Some(Quoted {
+        announcement_reply: false,
+        announcement_parent: None,
         labelled: Some(row.content.labelled()),
         chat: target.chat,
         sender: row.sender.clone(),

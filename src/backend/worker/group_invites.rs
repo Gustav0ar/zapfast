@@ -110,7 +110,7 @@ impl Worker {
         }
         let upgrade = || -> rusqlite::Result<bool> {
             let mut changed = false;
-            for (chat, id, raw) in self.archive.unsupported_kind_with_raw("group invite")? {
+            for (chat, id, raw) in self.archive.unsupported_with_raw("group invite")? {
                 let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                     continue;
                 };

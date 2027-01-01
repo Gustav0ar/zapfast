@@ -168,7 +168,8 @@ pub struct PreviewState {
     /// Scale the fitted image is drawn at, so zooming starts from what is
     /// on screen rather than from the original pixels.
     fit_scale: f32,
-    /// The chat whose album the viewer browses.
+    /// The originating chat, retained for access checks even for a profile
+    /// picture, which has no message or album.
     chat: ChatId,
     /// The message this picture came from.
     message: String,
@@ -189,6 +190,13 @@ pub struct PreviewState {
 }
 
 impl PreviewState {
+    /// Moves the album to the chat a privacy id resolved to.
+    pub fn rename_chat(&mut self, from: &str, to: &str) {
+        if self.chat == from {
+            self.chat = to.to_owned();
+        }
+    }
+
     const MIN_ZOOM: f32 = 0.25;
     const MAX_ZOOM: f32 = 4.0;
     pub const ZOOM_STEP: f32 = 1.25;
@@ -280,8 +288,16 @@ impl PreviewState {
         self.card
     }
 
-    /// The chat whose album the viewer browses.
+    /// The chat whose album the viewer browses, or empty for a profile picture.
     pub fn chat(&self) -> &str {
+        if self.stands_alone() {
+            return "";
+        }
+        &self.chat
+    }
+
+    /// The originating chat whose access also controls this preview.
+    pub fn source_chat(&self) -> &str {
         &self.chat
     }
 
@@ -289,7 +305,7 @@ impl PreviewState {
     /// from the info panel does: it has no album to browse, and nothing done
     /// to a chat closes it.
     pub fn stands_alone(&self) -> bool {
-        self.chat.is_empty()
+        self.message.is_empty() || self.chat.is_empty()
     }
 
     /// The message this picture came from.
@@ -430,6 +446,8 @@ pub struct StickerPreview {
     /// The open chat's message this audio sticker came from, whose sound
     /// the card plays.
     pub sound: Option<String>,
+    /// The chat that opened the card, kept even if the open chat changes.
+    pub sound_chat: Option<String>,
 }
 
 /// Longest pack name or publisher shown: WhatsApp's own limit for both.
@@ -489,6 +507,7 @@ impl StickerPreview {
             pack_name: sticker_label(&info.pack_name),
             publisher: sticker_label(&info.publisher),
             sound: None,
+            sound_chat: None,
         }
     }
 
@@ -697,6 +716,8 @@ mod tests {
         moving.extend_from_slice(b"ICCP\x00\x01\0\0");
         moving.extend(std::iter::repeat_n(0u8, 256));
         moving.extend_from_slice(b"ANIM");
+        let riff_size = (moving.len() - 8) as u32;
+        moving[4..8].copy_from_slice(&riff_size.to_le_bytes());
         std::fs::write(&path, &moving).expect("writes");
         assert!(StickerPreview::new(path).animated());
     }

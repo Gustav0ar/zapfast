@@ -53,11 +53,22 @@ eframe = { version = "0.38.0", default-features = false, features = ["accesskit"
 # egui never draws a colour emoji of its own under fastframe-emoji's.
 egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
 egui_extras = { version = "0.38.0", features = ["file", "image", "svg", "webp", "gif"] }
+# Renders downloaded PDFs in the native viewer without a browser or native library.
+hayro = "0.9.0"
+lopdf = { version = "0.48.0", default-features = false }
+# Counts inflated PDF streams without allocating the decoded copy.
+flate2 = "1.1"
 # Reads the colour emoji font's bitmaps for the demo tour's GIF fixtures. Keep
 # skrifa aligned with epaint to avoid compiling two versions.
 skrifa = "0.49"
 # Decodes JPEG, PNG, WebP, and GIF images.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+# ICC and CICP colour-profile transforms for wide-gamut and HDR photos.
+# Already included through `image`.
+moxcms = "0.8"
+# Decodes the HEIC photos iPhones shoot, to send them as JPEG. Pure Rust, so it
+# works the same on every platform with no library to build or install.
+heifer = { version = "=1.11.0", default-features = false, features = ["heic"] }
 # Draws the picture editor's marks with anti-aliasing. The lottie sticker
 # renderer already brings this version.
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
@@ -102,7 +113,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 # the call stack: signaling, the sans-IO media engine with MLOW and libopus
 # codecs, and the native UDP relay transport.
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "5c78c7d9125a96c454a8060cf998a66edfaf90db", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "voip", "ring"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util", "signal"] }
 # Queue between the call's audio streams and the engine.
 async-channel = "2.5"
 # Opens the WhatsApp WebSocket through a proxy. Both crates are already
@@ -134,6 +145,7 @@ qrcode = { version = "0.14", default-features = false }
 # and TLS stack.
 ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy"] }
 jiff = "1.0"
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 # Treats joined emoji as one grapheme. Already included through egui.
 unicode-segmentation = "1"
 # Unicode bidi properties; already included through URL/IDNA handling.
@@ -142,6 +154,8 @@ icu_properties = "2.3"
 unicode-bidi = "0.3.18"
 # Canonical decomposition for accent-insensitive chat/contact search.
 icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
+# Full Unicode case folding for PDF text search, including expansions like ß to ss.
+icu_casemap = { version = "2.3", default-features = false, features = ["compiled_data"] }
 # Opens downloaded attachments in their default desktop apps.
 open = "5"
 # File picker, clipboard images, and MIME detection for attachments. Clipboard
@@ -320,7 +334,7 @@ epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "2df0f7e8e
 # A file drag on Wayland and X11 moves the cursor (crmne/winit#14), so ZapFast
 # knows which chat the files are over, and a Windows window keeps DWM's frame
 # as it leaves fullscreen.
-winit = { git = "https://github.com/crmne/winit", rev = "6da77fa582d4945fc5f0843e835cee8a963c1789" }
+winit = { path = "../zapfast-winit-drag" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["rt-tokio-crypto-rust"] }
@@ -332,6 +346,12 @@ libc = "0.2"
 # The camera for video calls, through Video4Linux, in Rust: no build-time
 # bindings, so building on Linux needs nothing new.
 linuxvideo = "0.3.5"
+# Screen sharing in calls on Linux: the desktop's ScreenCast portal asks which
+# screen or window to share, and PipeWire delivers its frames. Both are the
+# system's own, so nothing is captured without the portal's dialog.
+# pipewire is already in the tree through fastframe-audio's audio backend.
+ashpd = { version = "0.13.13", default-features = false, features = ["tokio", "screencast"] }
+pipewire = "0.10.1"
 # Tells a Wayland window, which the compositor can blur behind the Messages
 # theme, from an X11 one. Already in the tree through eframe.
 raw-window-handle = "0.6"
@@ -346,8 +366,12 @@ wl-clipboard-rs = "0.9"
 # plain, square grey frame there (#397). The feature applies to eframe's
 # winit, the fork in [patch.crates-io].
 winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"] }
+x11rb = "0.13"
+x11-dl = "2.21"
+percent-encoding = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+drag = "2.1.1"
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 # The application menu bar, built with tray-icon's muda at the version
 # fastframe-tray uses.
@@ -364,6 +388,14 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 libc = "0.2"
 # The camera for video calls, through AVFoundation.
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-avfoundation"] }
+# Sharing the screen in calls: ScreenCaptureKit's picker and stream, read
+# through Core Media and Core Video.
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "SCContentSharingPicker", "SCShareableContent", "SCStream"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-video", "CMBase", "CMSampleBuffer", "CMTime"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "block2", "objc2"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = { version = "1.1", default-features = false }
@@ -376,7 +408,9 @@ raw-window-handle = "0.6"
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
 # Pauses other apps' media through the system media transport controls while
 # recording or playing voice messages. The same version cpal already uses.
-windows = { version = "0.62", features = ["Media_Control", "Foundation_Collections", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# Also shares the screen in calls: the system's capture picker and Windows
+# Graphics Capture, read through Direct3D 11.
+windows = { version = "0.62", features = ["Media_Control", "Foundation_Collections", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Registry", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Graphics", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_WinRT", "Win32_System_WinRT_Direct3D11", "Win32_UI_Shell"] }
 
 # The icon and version information Windows shows for the executable.
 [target.'cfg(windows)'.build-dependencies]
@@ -406,7 +440,9 @@ demo = []
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"
+# Malformed PDFs and media are handled on workers whose panic guards need unwinding.
+# The entry point installs a hook that aborts on any other thread's panic.
+panic = "unwind"
 
 # Full debuginfo tripled link time and test-build time; CARGO_PROFILE_DEV_DEBUG=true restores it.
 [profile.dev]

@@ -7,7 +7,7 @@
 //! phone's call log and the call-log messages in history) and from the calls
 //! ZapFast took part in.
 
-use egui::{Align, Frame, Layout, Margin, Rect, Sense, Vec2, pos2, vec2};
+use egui::{Frame, Layout, Margin, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::app::App;
 use crate::bidi::PainterExt as _;
@@ -200,6 +200,15 @@ fn matches(app: &App, id: &str, needle: &str) -> bool {
 /// draws for it: the call history, or the new-call list over it.
 pub fn list(app: &mut App, ui: &mut egui::Ui) {
     if app.new_call {
+        ui.horizontal_wrapped(|ui| {
+            crate::bidi::label(ui, "Copy call link");
+            for (video, label) in [(false, "Voice"), (true, "Video")] {
+                if ui.button(label).clicked() {
+                    app.backend
+                        .send(crate::backend::Command::CreateCallLink(video));
+                }
+            }
+        });
         new_call_list(app, ui);
     } else {
         history(app, ui);
@@ -385,6 +394,19 @@ fn history_row_ltr(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &
             message: message.id.clone(),
         });
     }
+    fastframe_ui::Menu::new()
+        .id(response.id.with("call-history-menu"))
+        .show_context(&response, |menu| {
+            if let Some(call) = removal_choice(menu, locale, row) {
+                actions.push(Action::ShowDialog(
+                    crate::model::Dialog::ConfirmRemoveCallLogEntry {
+                        account: app.account().id.clone(),
+                        chat: call.chat.clone(),
+                        message: call.id.clone(),
+                    },
+                ));
+            }
+        });
     // A person's call is called back, and a group's call in its group while
     // group calls are on; a call among several people with no group behind
     // it has no way back from here.
@@ -496,6 +518,46 @@ fn history_row_ltr(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &
         &kind,
         detail.as_deref(),
     );
+}
+
+/// Pick exactly one entry even when the list has folded several calls together.
+fn removal_choice<'a>(
+    menu: &mut fastframe_ui::MenuUi<'_>,
+    locale: Locale,
+    row: &'a [Message],
+) -> Option<&'a Message> {
+    if let [call] = row {
+        return super::menu::item(
+            menu,
+            Some(Icon::Trash),
+            &gettext(locale, "Delete from call history"),
+        )
+        .then_some(call);
+    }
+    super::menu::submenu(
+        menu,
+        Icon::Trash,
+        &gettext(locale, "Delete one call"),
+        |menu| {
+            for (index, call) in row.iter().enumerate() {
+                let Some(entry) = Entry::of(call) else {
+                    continue;
+                };
+                let time = crate::util::moment_stamp(locale, call.timestamp);
+                let description = summary(&entry, locale);
+                // The number also separates calls of the same type in the same minute.
+                let label = gettext(locale, "{number}. {time} · {call}")
+                    .replace("{number}", &(index + 1).to_string())
+                    .replace("{time}", &time)
+                    .replace("{call}", &description);
+                if super::menu::item(menu, None, &label) {
+                    return Some(call);
+                }
+            }
+            None
+        },
+    )
+    .flatten()
 }
 
 /// What a call was and how it went, on one line: "Video call · 12 min 34 s", with how many
@@ -659,16 +721,18 @@ fn new_call_list(app: &mut App, ui: &mut egui::Ui) {
 
 fn section(ui: &mut egui::Ui, palette: &theme::Palette, label: &str) {
     ui.add_space(10.0);
-    Frame::new()
-        .inner_margin(Margin {
-            left: 16,
-            right: 14,
-            top: 4,
-            bottom: 6,
-        })
-        .show(ui, |ui| {
-            theme::text(ui, label, theme::medium(13.0), palette.accent);
-        });
+    ui.with_layout(crate::rtl::top(ui), |ui| {
+        Frame::new()
+            .inner_margin(Margin {
+                left: 16,
+                right: 14,
+                top: 4,
+                bottom: 6,
+            })
+            .show(ui, |ui| {
+                theme::text(ui, label, theme::medium(13.0), palette.accent);
+            });
+    });
 }
 
 /// One person on the new-call list, with a voice and a video button.
@@ -681,30 +745,54 @@ fn person(app: &mut App, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>)
         vec2(ui.available_width(), theme::ROW_HEIGHT),
         Sense::hover(),
     );
+    // The buttons sit at the reading end, the left of the row when Arabic
+    // reads right to left.
+    let near = crate::rtl::behind(ui, crate::rtl::end_edge(ui, rect), 12.0);
+    let far = crate::rtl::behind(ui, crate::rtl::end_edge(ui, rect), 92.0);
     let buttons = Rect::from_min_max(
-        pos2(rect.right() - 92.0, rect.top()),
-        pos2(rect.right() - 12.0, rect.bottom()),
+        pos2(near.min(far), rect.top()),
+        pos2(near.max(far), rect.bottom()),
     );
     if ui.is_rect_visible(rect) {
         if response.hovered() {
             widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
         }
-        let avatar_rect =
-            Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), Vec2::splat(48.0));
+        let avatar_rect = Rect::from_center_size(
+            pos2(
+                crate::rtl::ahead(ui, crate::rtl::start_edge(ui, rect), 38.0),
+                rect.center().y,
+            ),
+            Vec2::splat(48.0),
+        );
         widgets::paint_avatar(ui, &palette, avatar_rect, &name, id, picture.as_deref());
-        let left = rect.left() + 76.0;
-        let width = (buttons.left() - 8.0 - left).max(0.0);
+        let text_start = crate::rtl::ahead(ui, crate::rtl::start_edge(ui, rect), 76.0);
+        let text_end = crate::rtl::behind(ui, crate::rtl::start_edge(ui, buttons), 8.0);
+        let width = crate::rtl::room(ui, text_start, text_end);
         let name_line = widgets::line(ui, &name, theme::medium(14.5), palette.text, width, 1);
-        name_line.paint(ui, pos2(left, rect.top() + 14.0), palette.text);
+        name_line.paint(
+            ui,
+            pos2(
+                crate::rtl::text_left(ui, text_start, name_line.size().x),
+                rect.top() + 14.0,
+            ),
+            palette.text,
+        );
         if let Some(phone) = crate::model::phone_of(id).map(crate::util::phone) {
             let phone_line = widgets::line(ui, &phone, theme::regular(13.0), palette.dim, width, 1);
-            phone_line.paint(ui, pos2(left, rect.top() + 38.0), palette.dim);
+            phone_line.paint(
+                ui,
+                pos2(
+                    crate::rtl::text_left(ui, text_start, phone_line.size().x),
+                    rect.top() + 38.0,
+                ),
+                palette.dim,
+            );
         }
     }
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(buttons)
-            .layout(Layout::right_to_left(Align::Center)),
+            .layout(crate::rtl::end(ui)),
     );
     let video = gettext(locale, "Video call {name}").replace("{name}", &name);
     if theme::icon_button(
@@ -877,6 +965,7 @@ mod tests {
     }
 
     fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        crate::rtl::set(ctx, app.locale.rtl());
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 600.0))),
@@ -899,6 +988,33 @@ mod tests {
     }
 
     #[test]
+    fn right_clicking_a_calls_row_opens_its_menu_without_calling_or_opening_a_chat() {
+        let (_directory, mut app, ctx) = calls_app();
+        frame(&mut app, &ctx, vec![]);
+        let id = row_id(ADA, "1");
+        let row = ctx.read_response(id).unwrap().rect;
+        let pos = row.left_center() + vec2(40.0, 0.0);
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(pos), press(true)],
+        );
+        frame(&mut app, &ctx, vec![press(false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(egui::Popup::is_id_open(&ctx, id.with("call-history-menu")));
+        assert!(
+            app.actions.is_empty(),
+            "opening the menu is not a call or a deletion"
+        );
+    }
+
+    #[test]
     fn a_history_row_opens_its_chat_and_its_button_calls_back() {
         let (_directory, mut app, ctx) = calls_app();
         frame(&mut app, &ctx, vec![]);
@@ -912,6 +1028,35 @@ mod tests {
         app.actions.clear();
         // The call-back button sits at the row's right end.
         frame(&mut app, &ctx, click(row.right_center() - vec2(30.0, 0.0)));
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            matches!(app.actions.as_slice(), [Action::StartCall(chat)] if chat == ADA),
+            "{:?}",
+            app.actions
+        );
+    }
+
+    /// In Arabic the row is the same tile mirrored: the avatar and the names
+    /// sit on the right, and the call-back button at the left end.
+    #[test]
+    fn a_history_row_mirrors_for_arabic() {
+        let (_directory, mut app, ctx) = calls_app();
+        app.locale = Locale::Arabic;
+        frame(&mut app, &ctx, vec![]);
+        let row = ctx.read_response(row_id(ADA, "1")).unwrap().rect;
+        app.actions.clear();
+        frame(&mut app, &ctx, click(row.right_center() - vec2(40.0, 0.0)));
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            matches!(
+                app.actions.as_slice(),
+                [Action::PickCall { chat, message }] if chat == ADA && message == "1"
+            ),
+            "{:?}",
+            app.actions
+        );
+        app.actions.clear();
+        frame(&mut app, &ctx, click(row.left_center() + vec2(30.0, 0.0)));
         frame(&mut app, &ctx, vec![]);
         assert!(
             matches!(app.actions.as_slice(), [Action::StartCall(chat)] if chat == ADA),
@@ -998,6 +1143,39 @@ mod tests {
         let mut found = None;
         for y in (0..600).step_by(4) {
             let at = egui::pos2(400.0 - 12.0 - 30.0 - 4.0 - 15.0, y as f32);
+            app.actions.clear();
+            frame(&mut app, &ctx, click(at));
+            frame(&mut app, &ctx, vec![]);
+            if !app.actions.is_empty() {
+                found = Some(app.actions.clone());
+                break;
+            }
+        }
+        let actions = found.expect("a voice button answers a click");
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::StartCall(_), Action::ShowNewCall(false)]
+            ),
+            "{actions:?}"
+        );
+    }
+
+    /// The new-call rows mirror as the history does: their voice and video
+    /// buttons sit at the left end in Arabic.
+    #[test]
+    fn a_new_call_row_mirrors_for_arabic() {
+        let (_directory, mut app, ctx) = calls_app();
+        app.locale = Locale::Arabic;
+        app.new_call = true;
+        app.chats.push(crate::model::Chat::new(
+            GRACE.to_owned(),
+            "Grace".to_owned(),
+        ));
+        frame(&mut app, &ctx, vec![]);
+        let mut found = None;
+        for y in (0..600).step_by(4) {
+            let at = egui::pos2(12.0 + 30.0 + 4.0 + 15.0, y as f32);
             app.actions.clear();
             frame(&mut app, &ctx, click(at));
             frame(&mut app, &ctx, vec![]);
@@ -1227,5 +1405,50 @@ mod tests {
         assert!(entry.group);
         let one_to_one = call(ADA, "1", true, 60, CallStatus::Answered);
         assert_eq!(Entry::of(&one_to_one).unwrap().participants, None);
+    }
+
+    /// A long call name stops before its timestamp in both directions, so the
+    /// stamp stays readable and the call button keeps its own room.
+    #[test]
+    fn a_long_call_name_stops_before_its_timestamp() {
+        for rtl in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 80.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    crate::rtl::set(ui.ctx(), rtl);
+                    let (start, end) = if rtl { (300.0, 40.0) } else { (40.0, 300.0) };
+                    let available = crate::rtl::room(ui, start, end) - 8.0;
+                    let stamp_width = 48.0;
+                    let name_width =
+                        crate::rtl::name_width_before_stamp(ui, start, end, stamp_width);
+                    assert!(
+                        (name_width - (available - stamp_width)).abs() < 0.5,
+                        "rtl {rtl}: the stamp takes its own width, {name_width} of {available}"
+                    );
+                    let name = widgets::line(
+                        ui,
+                        "A long call name that would run under the timestamp",
+                        theme::medium(14.5),
+                        egui::Color32::WHITE,
+                        name_width,
+                        1,
+                    );
+                    assert!(
+                        name.size().x < available - stamp_width + 1.0,
+                        "rtl {rtl}: the galley is {} wide, not {available}",
+                        name.size().x
+                    );
+                },
+            );
+            output.textures_delta.clear();
+        }
     }
 }

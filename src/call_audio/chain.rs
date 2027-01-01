@@ -262,8 +262,8 @@ impl VoiceLevel {
         }
     }
 
-    /// Takes an engine frame and returns every whole chunk now ready.
-    pub fn process(&mut self, frame: &[i16]) -> Vec<i16> {
+    /// Takes an engine frame and returns every whole chunk now ready, as `f32`.
+    pub fn process(&mut self, frame: &[i16]) -> Vec<f32> {
         self.pending.extend(
             frame
                 .iter()
@@ -281,9 +281,7 @@ impl VoiceLevel {
                 *chunk = scratch;
             }
         }
-        out.into_iter()
-            .map(|sample| (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16)
-            .collect()
+        out
     }
 }
 

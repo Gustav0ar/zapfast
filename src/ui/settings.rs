@@ -448,6 +448,27 @@ fn sections(app: &App) -> Vec<Section> {
         app.accounts.len(),
     );
     appearance.row(translated(locale, "Theme"), detail, theme_picker);
+    // Only AMOLED takes an accent of its own (Settings::accent_color).
+    if app.settings.theme == ThemeChoice::Amoled && app.settings.custom_theme.is_none() {
+        appearance.row(
+            translated(locale, "Accent colour"),
+            translated(
+                locale,
+                "Buttons, highlights and your own message bubbles take it.",
+            ),
+            accent_picker,
+        );
+    }
+    appearance.row(
+        translated(locale, "Bubble shape"),
+        translated(locale, "The Messages theme keeps its own balloons."),
+        bubble_shape_picker,
+    );
+    appearance.row(
+        translated(locale, "Message text size"),
+        translated(locale, "Only the text inside message bubbles."),
+        bubble_text_picker,
+    );
     appearance.row(
         translated(locale, "Font"),
         translated(
@@ -458,7 +479,7 @@ fn sections(app: &App) -> Vec<Section> {
     );
     appearance.row(
         translated(locale, "Wallpaper"),
-        Text::default(),
+        translated(locale, "The picture behind your conversations."),
         move |ui, app| {
             let label = if app.account().settings.wallpaper_image.is_some() {
                 crate::i18n::gettext(app.locale, "Image").into_owned()
@@ -520,7 +541,14 @@ fn sections(app: &App) -> Vec<Section> {
             }
         },
     );
-    appearance.row(translated(locale, "Language"), "", language_picker);
+    appearance.row(
+        translated(locale, "Language"),
+        translated(
+            locale,
+            "The language of the interface. Auto follows your system.",
+        ),
+        language_picker,
+    );
     // macOS keeps its own traffic lights over ZapFast's headers.
     if cfg!(any(windows, target_os = "linux")) {
         appearance.row(
@@ -535,9 +563,74 @@ fn sections(app: &App) -> Vec<Section> {
 
     let mut chats = Section::new(translated(locale, "Chats"));
     chats.toggle(
+        translated(locale, "Play stickers and GIFs automatically"),
+        translated(locale, "When off, they move only under the pointer."),
+        |settings| &mut settings.autoplay_stickers,
+    );
+    chats.toggle(
+        translated(locale, "Show label badges in chat list"),
+        translated(
+            locale,
+            "Show coloured mini pills for each chat's labels under its message preview.",
+        ),
+        |settings| &mut settings.show_label_pills,
+    );
+    chats.row(
+        translated(locale, "Maximum label badges per chat"),
+        translated(
+            locale,
+            "Auto fits as many label pills as the row allows; extra labels collapse into +N.",
+        ),
+        move |ui, app| {
+            let auto_label = crate::i18n::gettext(app.locale, "Auto");
+            let choices: [(Option<u8>, Cow<'_, str>); 4] = [
+                (Some(3), Cow::Borrowed("3")),
+                (Some(2), Cow::Borrowed("2")),
+                (Some(1), Cow::Borrowed("1")),
+                (None, auto_label),
+            ];
+            ui.add_enabled_ui(app.settings.show_label_pills, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (value, label) in choices {
+                    let active = app.settings.max_label_pills == value;
+                    if theme::soft_button(ui, &palette, None, label.as_ref(), active).clicked()
+                        && !active
+                    {
+                        app.settings.max_label_pills = value;
+                        app.actions.push(Action::SettingsChanged);
+                    }
+                }
+            });
+        },
+    );
+    chats.toggle(
         translated(locale, "Enter sends"),
         keyed(translated(locale, "When off, Ctrl+Enter sends.")),
         |settings| &mut settings.enter_sends,
+    );
+    chats.toggle(
+        translated(locale, "Keyboard hints"),
+        translated(
+            locale,
+            "Escape leaves the text field, then F labels everything you can click. Type a label to click it.",
+        ),
+        |settings| &mut settings.keyboard_hints,
+    );
+    chats.toggle(
+        translated(locale, "Reopen the picker on the last tab"),
+        translated(
+            locale,
+            "The emoji button opens Emoji, GIFs or Stickers, whichever was used last.",
+        ),
+        |settings| &mut settings.remember_picker_tab,
+    );
+    chats.toggle(
+        translated(locale, "Capitalize messages"),
+        translated(
+            locale,
+            "Capitalize the first letter of new text messages when you send them.",
+        ),
+        |settings| &mut settings.capitalize_messages,
     );
     chats.account_toggle(
         translated(locale, "Download files automatically"),
@@ -584,6 +677,30 @@ fn sections(app: &App) -> Vec<Section> {
             });
             if response.changed() {
                 app.actions.push(Action::SetKeepChatsArchived(keep));
+            }
+        },
+    );
+    chats.row(
+        translated(locale, "Sync labels with WhatsApp Lists"),
+        translated(
+            locale,
+            "Sync custom lists and chat labels with your phone. Turning this off keeps existing labels local.",
+        ),
+        move |ui, app| {
+            let mut sync = app.settings.sync_whatsapp_lists;
+            let response = widgets::switch(ui, &mut sync);
+            theme::reveal_focus(&response);
+            let label = crate::i18n::gettext(app.locale, "Sync labels with WhatsApp Lists");
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::CheckBox,
+                    ui.is_enabled(),
+                    sync,
+                    label.as_ref(),
+                )
+            });
+            if response.changed() {
+                app.actions.push(Action::SetSyncWhatsAppLists(sync));
             }
         },
     );
@@ -717,7 +834,7 @@ fn sections(app: &App) -> Vec<Section> {
     );
     privacy.account_toggle(
         translated(locale, "Show when you are typing"),
-        "",
+        translated(locale, "Lets other people see that you are writing."),
         |settings| &mut settings.send_typing,
     );
     app_lock_rows(app, &mut privacy);
@@ -727,7 +844,7 @@ fn sections(app: &App) -> Vec<Section> {
     if linked {
         privacy.row(
             translated(locale, "Blocked contacts"),
-            "",
+            translated(locale, "People you do not want to hear from."),
             move |ui, app| {
                 if theme::pill_button(
                     ui,
@@ -890,7 +1007,7 @@ fn sections(app: &App) -> Vec<Section> {
         .settings
         .proxy
         .is_empty()
-        .then(crate::proxy::for_whatsapp)
+        .then(|| crate::proxy::from_env("web.whatsapp.com"))
         .flatten();
     let description = if crate::proxy::downloads_blocked() {
         translated(
@@ -1272,13 +1389,13 @@ fn theme_picker(ui: &mut egui::Ui, app: &mut App) {
             .as_deref()
             .map(|name| fastframe_theme::display_name(name).to_owned())
             .unwrap_or_else(|| app.settings.theme.said(app.locale).into_owned());
-        let response = super::mirror::combo(
-            ui,
-            egui::ComboBox::from_id_salt("appearance_theme")
-                .selected_text(" ")
-                .width(200.0_f32.min(ui.available_width()))
-                .height(320.0),
-            |ui| {
+        let response = egui::ComboBox::from_id_salt("appearance_theme")
+            .selected_text(" ")
+            .width(200.0_f32.min(ui.available_width()))
+            // Tall enough for the built-in choices and the first palettes
+            // without scrolling.
+            .height(354.0)
+            .show_ui(ui, |ui| {
                 for &choice in ThemeChoice::ALL {
                     if theme_option(
                         ui,
@@ -1303,8 +1420,8 @@ fn theme_picker(ui: &mut egui::Ui, app: &mut App) {
                             .push(Action::SetCustomTheme(custom.filename.clone()));
                     }
                 }
-            },
-        );
+            })
+            .response;
         theme::reveal_focus(&response);
         let rect = response.rect;
         let text = widgets::line(
@@ -1325,28 +1442,33 @@ fn theme_picker(ui: &mut egui::Ui, app: &mut App) {
             info.current_text_value = Some(selected.to_owned());
             info
         });
-        if theme::soft_button(
-            ui,
-            &palette,
-            Some(Icon::ExternalLink),
-            &crate::i18n::gettext(app.locale, "Open themes folder"),
-            false,
-        )
-        .clicked()
-        {
-            app.actions.push(Action::OpenThemesFolder);
-        }
-        if theme::soft_button(
-            ui,
-            &palette,
-            Some(Icon::ExternalLink),
-            &crate::i18n::gettext(app.locale, "How to make a theme"),
-            false,
-        )
-        .clicked()
-        {
-            app.actions.push(Action::OpenUrl(THEMES_GUIDE.to_owned()));
-        }
+        // The two buttons sit on one line, so the row is no taller than the
+        // ones below it. They wrap only when a narrow window leaves them
+        // no room, instead of overflowing the row.
+        ui.horizontal_wrapped(|ui| {
+            if theme::soft_button(
+                ui,
+                &palette,
+                Some(Icon::ExternalLink),
+                &crate::i18n::gettext(app.locale, "Themes folder"),
+                false,
+            )
+            .clicked()
+            {
+                app.actions.push(Action::OpenThemesFolder);
+            }
+            if theme::soft_button(
+                ui,
+                &palette,
+                Some(Icon::ExternalLink),
+                &crate::i18n::gettext(app.locale, "Theme guide"),
+                false,
+            )
+            .clicked()
+            {
+                app.actions.push(Action::OpenUrl(THEMES_GUIDE.to_owned()));
+            }
+        });
     });
 }
 
@@ -1354,6 +1476,256 @@ fn theme_picker(ui: &mut egui::Ui, app: &mut App) {
 const THEMES_GUIDE: &str = "https://zapfast.rocks/themes/";
 
 /// The interface language menu.
+/// The accent colours as a row of dots, the current one ticked. The first
+/// goes back to the theme's own accent.
+fn accent_picker(ui: &mut egui::Ui, app: &mut App) {
+    use crate::settings::AccentColor;
+    const DOT: f32 = 20.0;
+    let palette = app.palette;
+    let selected = app.settings.accent;
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        custom_accent(ui, app, DOT);
+        for &accent in AccentColor::ALL.iter().rev() {
+            let name = accent.said(app.locale);
+            let (rect, response) = ui.allocate_exact_size(Vec2::splat(DOT), Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::Button,
+                    ui.is_enabled(),
+                    accent == selected,
+                    name.as_ref(),
+                )
+            });
+            theme::reveal_focus(&response);
+            theme::focus_outline(ui, response.id, rect, DOT / 2.0);
+            if ui.is_rect_visible(rect) {
+                let fill = match accent.color() {
+                    Some(color) => palette.with_accent(Some(color)).accent,
+                    None if response.hovered() => palette.surface_hover,
+                    None => palette.surface,
+                };
+                let radius = if response.hovered() && accent.color().is_some() {
+                    DOT / 2.0
+                } else {
+                    DOT / 2.0 - 1.0
+                };
+                ui.painter().circle_filled(rect.center(), radius, fill);
+                if accent == selected {
+                    let ink = if accent.color().is_some() {
+                        palette.with_accent(accent.color()).on_accent
+                    } else {
+                        palette.text
+                    };
+                    theme::paint_icon(ui, Icon::Check, rect, 14.0, ink);
+                } else if accent == AccentColor::Theme {
+                    theme::paint_icon(ui, Icon::RotateLeft, rect, 12.0, palette.secondary);
+                }
+            }
+            if response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .bidi_hover_text(name.as_ref())
+                .clicked()
+            {
+                app.actions.push(Action::SetAccent(accent));
+            }
+        }
+    });
+}
+
+/// The sizes offered for the text in message bubbles, in percent.
+const BUBBLE_TEXT_SIZES: [u8; 5] = [80, 90, 100, 110, 120];
+
+fn bubble_text_picker(ui: &mut egui::Ui, app: &mut App) {
+    let palette = app.palette;
+    let selected = app.settings.bubble_text_percent;
+    let response = egui::ComboBox::from_id_salt("bubble_text_size")
+        .selected_text(format!("{selected}%"))
+        .width(120.0_f32.min(ui.available_width()))
+        .show_ui(ui, |ui| {
+            for percent in BUBBLE_TEXT_SIZES {
+                if theme_option(ui, &palette, &format!("{percent}%"), selected == percent) {
+                    app.actions.push(Action::SetBubbleTextSize(percent));
+                }
+            }
+        });
+    theme::reveal_focus(&response.response);
+}
+
+/// A tile for each bubble shape, each drawing a small pair of bubbles in it.
+fn bubble_shape_picker(ui: &mut egui::Ui, app: &mut App) {
+    use crate::theme::BubbleShape;
+    const TILE: Vec2 = vec2(54.0, 40.0);
+    let palette = app.palette;
+    let selected = app.settings.bubble_shape;
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for &shape in BubbleShape::ALL.iter().rev() {
+            let name = shape.said(app.locale);
+            let (rect, response) = ui.allocate_exact_size(TILE, Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::Button,
+                    ui.is_enabled(),
+                    shape == selected,
+                    name.as_ref(),
+                )
+            });
+            theme::reveal_focus(&response);
+            theme::focus_outline(ui, response.id, rect, 10.0);
+            if ui.is_rect_visible(rect) {
+                let back = if shape == selected {
+                    palette.accent.gamma_multiply(0.25)
+                } else if response.hovered() {
+                    palette.surface_hover
+                } else {
+                    palette.surface
+                };
+                ui.painter().rect_filled(rect, 10.0, back);
+                let preview = palette.with_bubble_shape(shape);
+                let screen = egui::Rangef::new(rect.top(), rect.bottom());
+                let ppp = ui.ctx().pixels_per_point();
+                let incoming = Rect::from_min_size(rect.min + vec2(9.0, 7.0), vec2(24.0, 11.0));
+                let outgoing = Rect::from_min_size(rect.min + vec2(21.0, 22.0), vec2(24.0, 11.0));
+                ui.painter().add(widgets::bubble_shape(
+                    &preview,
+                    incoming,
+                    preview.bubble_in,
+                    Some(widgets::Side::Left),
+                    ppp,
+                    screen,
+                ));
+                ui.painter().add(widgets::bubble_shape(
+                    &preview,
+                    outgoing,
+                    preview.bubble_out,
+                    Some(widgets::Side::Right),
+                    ppp,
+                    screen,
+                ));
+            }
+            if response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .bidi_hover_text(name.as_ref())
+                .clicked()
+            {
+                app.actions.push(Action::SetBubbleShape(shape));
+            }
+        }
+    });
+}
+
+/// The dot for the person's own accent: their last colour, or a plus until
+/// they pick one. It opens a colour picker with a hex field.
+fn custom_accent(ui: &mut egui::Ui, app: &mut App, dot: f32) {
+    use crate::settings::AccentColor;
+    let palette = app.palette;
+    let chosen = app.settings.accent == AccentColor::Custom;
+    let own = app
+        .settings
+        .accent_custom
+        .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
+    let name = AccentColor::Custom.said(app.locale);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(dot), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), chosen, name.as_ref())
+    });
+    theme::reveal_focus(&response);
+    theme::focus_outline(ui, response.id, rect, dot / 2.0);
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let radius = if hovered { dot / 2.0 } else { dot / 2.0 - 1.0 };
+        match own {
+            Some(colour) => {
+                let shown = palette.with_accent(Some(colour));
+                ui.painter()
+                    .circle_filled(rect.center(), radius, shown.accent);
+                let icon = if chosen { Icon::Check } else { Icon::Plus };
+                theme::paint_icon(ui, icon, rect, 13.0, shown.on_accent);
+            }
+            None => {
+                // A ring of the preset hues says "any colour" without an edge.
+                let steps = 24;
+                for step in 0..steps {
+                    let hue = step as f32 / steps as f32;
+                    let colour: egui::Color32 = egui::ecolor::Hsva::new(hue, 0.85, 1.0, 1.0).into();
+                    let angle = hue * std::f32::consts::TAU;
+                    let at = rect.center() + Vec2::angled(angle) * (radius - 3.0);
+                    ui.painter().circle_filled(at, 3.2, colour);
+                }
+                theme::paint_icon(ui, Icon::Plus, rect, 11.0, palette.text);
+            }
+        }
+    }
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .bidi_hover_text(name.as_ref());
+    // A saved colour comes back with a click, as a preset's would.
+    if response.clicked()
+        && !chosen
+        && let Some(colour) = own
+    {
+        app.actions.push(Action::SetCustomAccent([
+            colour.r(),
+            colour.g(),
+            colour.b(),
+        ]));
+    }
+    let start = own.unwrap_or(palette.accent);
+    egui::Popup::from_toggle_button_response(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(220.0);
+            ui.spacing_mut().slider_width = 200.0;
+            let mut colour = start;
+            if egui::color_picker::color_picker_color32(
+                ui,
+                &mut colour,
+                egui::color_picker::Alpha::Opaque,
+            ) && colour != start
+            {
+                app.actions.push(Action::SetCustomAccent([
+                    colour.r(),
+                    colour.g(),
+                    colour.b(),
+                ]));
+            }
+            ui.add_space(6.0);
+            let id = egui::Id::unique("settings-accent-hex");
+            let mut hex = ui.data_mut(|data| {
+                data.get_temp::<String>(id).unwrap_or_else(|| {
+                    format!("#{:02x}{:02x}{:02x}", start.r(), start.g(), start.b())
+                })
+            });
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut hex)
+                    .desired_width(f32::INFINITY)
+                    .char_limit(7)
+                    .bidi_hint_text(ui, "#ff2e93", egui::FontSelection::Default),
+            );
+            if edit.changed()
+                && let Some(rgb) = parse_hex(&hex)
+            {
+                app.actions.push(Action::SetCustomAccent(rgb));
+            }
+            if edit.has_focus() || edit.changed() {
+                ui.data_mut(|data| data.insert_temp(id, hex));
+            } else {
+                ui.data_mut(|data| data.remove::<String>(id));
+            }
+        });
+}
+
+/// `#rrggbb` or `rrggbb` as sRGB.
+fn parse_hex(text: &str) -> Option<[u8; 3]> {
+    let digits = text.trim().trim_start_matches('#');
+    if digits.len() != 6 || !digits.is_ascii() {
+        return None;
+    }
+    let channel = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
+    Some([channel(0)?, channel(2)?, channel(4)?])
+}
+
 fn font_picker(ui: &mut egui::Ui, app: &mut App) {
     use crate::settings::FontChoice;
     let palette = app.palette;
@@ -1574,7 +1946,7 @@ pub fn wallpaper_show(app: &mut App, ui: &mut egui::Ui) {
                     pos2(divider_x, divider_top),
                     pos2(divider_x, divider_top + body_height),
                 ],
-                Stroke::new(1.0, palette.outline),
+                palette.edge(),
             );
         },
     );
@@ -1643,7 +2015,7 @@ fn wallpaper_color_button(
             Stroke::new(4.0, fill.gamma_multiply(0.5))
         } else if color == WallpaperColor::Theme {
             // Otherwise the swatch vanishes into a panel of the same colour.
-            Stroke::new(1.0, palette.outline)
+            palette.edge()
         } else {
             Stroke::NONE
         })
@@ -1804,7 +2176,7 @@ fn section(
     ui.add_space(8.0);
     Frame::new()
         .fill(theme::blend(palette.panel, palette.surface, 0.5))
-        .stroke(Stroke::new(1.0, palette.outline))
+        .stroke(palette.edge())
         .corner_radius(CornerRadius::same(theme::RADIUS + 2))
         // Every row ends with its own gap, so the bottom margin is smaller.
         .inner_margin(Margin {
@@ -1897,7 +2269,8 @@ fn account(app: &mut App, ui: &mut egui::Ui) {
     .max(0.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = ACCOUNT_GAP;
-        let picture = app.avatar_full(&me).or_else(|| app.avatar(&me));
+        let (full, small) = app.avatar_sizes(&me);
+        let picture = widgets::ready_picture(ui, ACCOUNT_AVATAR, full, small);
         let change_picture = crate::i18n::gettext(app.locale, "Change profile picture");
         if widgets::clickable_avatar(
             ui,
@@ -2266,13 +2639,19 @@ fn sound_control(ui: &mut egui::Ui, app: &mut App, mention: bool) {
     } else {
         app.settings.message_sound.clone()
     };
-    let choices = [
+    let mut choices = vec![
         (NotificationSound::Receive, "Pidgin".into()),
         (NotificationSound::Alert, gettext(locale, "Pidgin alert")),
+    ];
+    choices.extend(
+        crate::notification_tones::Tone::ALL
+            .map(|tone| (NotificationSound::Tone(tone), tone.said(locale))),
+    );
+    choices.extend([
         (NotificationSound::System, gettext(locale, "System default")),
         // Translators: no notification sound.
         (NotificationSound::None, pgettext(locale, "sound", "None")),
-    ];
+    ]);
     let selected = match &current {
         NotificationSound::Custom(path) => path.file_name().map_or_else(
             || crate::i18n::gettext(locale, "Custom").into_owned(),
@@ -2520,6 +2899,14 @@ fn theme_option(ui: &mut egui::Ui, palette: &theme::Palette, text: &str, selecte
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_hex_accent_reads_with_or_without_its_hash() {
+        assert_eq!(super::parse_hex("#ff2e93"), Some([0xff, 0x2e, 0x93]));
+        assert_eq!(super::parse_hex("00E676"), Some([0x00, 0xe6, 0x76]));
+        assert_eq!(super::parse_hex("#ff2e9"), None);
+        assert_eq!(super::parse_hex("#gg0000"), None);
+    }
     use super::*;
 
     /// A picked device that is not plugged in shows the name saved for it,

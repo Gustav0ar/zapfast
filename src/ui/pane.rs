@@ -108,11 +108,11 @@ pub(super) fn docked(
     let palette = app.palette;
     let max = (region.width() - conversation_min).clamp(min, MAX_WIDTH);
     let wanted = wanted.clamp(min, max);
-    let id = egui::Id::unique(id);
+    let panel_id = ui.scope_id().with(id);
     // egui would remember a width a narrow window squeezed; the saved width
     // is the reader's, so it comes back when the window widens again.
     ui.ctx()
-        .data_mut(|data| data.remove::<egui::PanelState>(id));
+        .data_mut(|data| data.remove::<egui::PanelState>(panel_id));
     let response = if app.locale.rtl() {
         egui::Panel::left(id)
     } else {
@@ -183,7 +183,7 @@ pub(super) fn overlay(
             ui.painter().vline(
                 if rtl { rect.right() } else { rect.left() },
                 rect.y_range(),
-                Stroke::new(1.0, palette.outline),
+                palette.edge(),
             );
         });
 }
@@ -301,11 +301,8 @@ fn search(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
     if app.chat_search_calendar {
         calendar_popup(app, ui, &palette, calendar_button);
     }
-    ui.painter().hline(
-        ui.max_rect().x_range(),
-        ui.cursor().top(),
-        Stroke::new(1.0, palette.outline),
-    );
+    ui.painter()
+        .hline(ui.max_rect().x_range(), ui.cursor().top(), palette.edge());
     if app.chat_search.trim().is_empty() && app.chat_search_day.is_none() {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
@@ -625,11 +622,16 @@ fn month_grid(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             ui.painter()
                 .circle_filled(cell.center(), radius, palette.surface_hover);
         } else if date == today {
-            ui.painter().circle_stroke(
-                cell.center(),
-                radius,
-                Stroke::new(1.0, palette.surface_active),
-            );
+            if palette.borderless {
+                ui.painter()
+                    .circle_filled(cell.center(), radius, palette.surface_active);
+            } else {
+                ui.painter().circle_stroke(
+                    cell.center(),
+                    radius,
+                    Stroke::new(1.0, palette.surface_active),
+                );
+            }
         }
         let colour = if selected {
             palette.on_accent

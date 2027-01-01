@@ -1,8 +1,8 @@
 //! Label chips, the label menu, and the label manager.
 //!
-//! Labels are local to this computer: a name, a colour, and the chats that
-//! wear them. They are not WhatsApp Business labels or WhatsApp lists, and
-//! nothing here reaches the phone or the protocol.
+//! Labels sync bidirectionally with WhatsApp Custom Lists and Business Labels
+//! via app-state sync (`label_edit` and `label_jid`), while remaining usable
+//! offline with a local queue.
 
 use std::borrow::Cow;
 
@@ -24,6 +24,182 @@ pub const PRESET_COLORS: [&str; 10] = [
 ];
 
 const ROW_HEIGHT: f32 = 34.0;
+
+/// Extra height added to a chat-list row when it displays label pills.
+pub const CARD_PILL_ROW_EXTRA: f32 = 20.0;
+
+/// Whether `chat` wears at least one existing label, without allocating.
+pub fn has_chat_labels(app: &App, chat: &Chat) -> bool {
+    !chat.labels.is_empty()
+        && app
+            .labels
+            .iter()
+            .any(|label| app.chat_wears(chat, &label.id))
+}
+
+/// Returns the existing labels worn by `chat`, ordered to match the filter bar.
+pub fn chat_labels<'a>(app: &'a App, chat: &Chat) -> Vec<&'a Label> {
+    if chat.labels.is_empty() {
+        return Vec::new();
+    }
+    app.labels
+        .iter()
+        .filter(|label| app.chat_wears(chat, &label.id))
+        .collect()
+}
+
+/// Paints compact coloured mini-pill badges for a chat card's labels,
+/// returning how many full label pills were drawn (remaining labels collapse
+/// into a `+N` overflow badge).
+pub fn paint_card_pills(
+    ui: &egui::Ui,
+    palette: &Palette,
+    labels: &[&Label],
+    max_pills: Option<u8>,
+    left: f32,
+    right: f32,
+    top: f32,
+) -> usize {
+    if labels.is_empty() || right <= left {
+        return 0;
+    }
+    let cap = max_pills.map(|limit| usize::from(limit).max(1));
+    const PILL_HEIGHT: f32 = 18.0;
+    const PILL_RADIUS: f32 = PILL_HEIGHT / 2.0;
+    const PILL_GAP: f32 = 4.5;
+    const PAD_LEFT: f32 = 6.0;
+    const PAD_RIGHT: f32 = 7.0;
+    const DOT_RADIUS: f32 = 2.8;
+    const DOT_GAP: f32 = 4.5;
+    const OVERFLOW_RESERVE: f32 = 30.0;
+
+    let painter = ui.painter();
+    let font = theme::medium(10.5);
+    let chrome = PAD_LEFT + DOT_RADIUS * 2.0 + DOT_GAP + PAD_RIGHT;
+    let measure_count = cap.map_or(labels.len(), |limit| limit.min(labels.len()));
+    let mut natural_lines: Vec<Option<widgets::Line>> = labels[..measure_count]
+        .iter()
+        .map(|label| {
+            Some(widgets::line(
+                ui,
+                &label.name,
+                font.clone(),
+                palette.text,
+                f32::INFINITY,
+                1,
+            ))
+        })
+        .collect();
+    let natural_widths: Vec<f32> = natural_lines
+        .iter()
+        .map(|line| chrome + line.as_ref().map_or(0.0, |line| line.size().x))
+        .collect();
+    let mut x = left;
+    let mut drawn = 0usize;
+
+    for (index, label) in labels[..measure_count].iter().enumerate() {
+        let remaining_after = labels.len() - index - 1;
+        let available = right - x;
+        let capped_here = cap.is_some_and(|limit| drawn + 1 >= limit);
+        let remaining_total: f32 = if capped_here {
+            0.0
+        } else {
+            natural_widths[index..].iter().sum::<f32>() + PILL_GAP * remaining_after as f32
+        };
+        let reserve = if remaining_after > 0 && (capped_here || remaining_total > available) {
+            PILL_GAP + OVERFLOW_RESERVE
+        } else {
+            0.0
+        };
+        let max_pill_width = (available - reserve).max(0.0);
+        let natural_pill_width = natural_widths[index];
+
+        if index > 0 && natural_pill_width > max_pill_width {
+            break;
+        }
+
+        let max_text_width = (max_pill_width - chrome).max(0.0);
+        if index == 0 && max_text_width < 8.0 {
+            break;
+        }
+
+        let text = if natural_pill_width <= max_pill_width {
+            natural_lines[index].take().unwrap_or_else(|| {
+                widgets::line(
+                    ui,
+                    &label.name,
+                    font.clone(),
+                    palette.text,
+                    max_text_width,
+                    1,
+                )
+            })
+        } else {
+            widgets::line(
+                ui,
+                &label.name,
+                font.clone(),
+                palette.text,
+                max_text_width,
+                1,
+            )
+        };
+        let pill_width = (chrome + text.size().x).min(available).max(chrome);
+        let pill_rect = Rect::from_min_size(pos2(x, top), vec2(pill_width, PILL_HEIGHT));
+        let color = color_of(palette, &label.color_hex);
+
+        painter.rect_filled(pill_rect, PILL_RADIUS, color.gamma_multiply(0.16));
+        painter.rect_stroke(
+            pill_rect,
+            PILL_RADIUS,
+            Stroke::new(1.0, color.gamma_multiply(0.38)),
+            egui::StrokeKind::Inside,
+        );
+        painter.circle_filled(
+            pos2(
+                pill_rect.left() + PAD_LEFT + DOT_RADIUS,
+                pill_rect.center().y,
+            ),
+            DOT_RADIUS,
+            color,
+        );
+        text.paint(
+            ui,
+            pos2(
+                pill_rect.left() + PAD_LEFT + DOT_RADIUS * 2.0 + DOT_GAP,
+                pill_rect.center().y - text.size().y / 2.0,
+            ),
+            palette.text,
+        );
+
+        x += pill_width + PILL_GAP;
+        drawn += 1;
+    }
+
+    let hidden = labels.len() - drawn;
+    if hidden > 0 && right - x >= 22.0 {
+        let more = format!("+{hidden}");
+        let more_galley = painter.bidi_layout_no_wrap(more, font, palette.secondary);
+        let more_width = (more_galley.size().x + 12.0).min(right - x);
+        let more_rect = Rect::from_min_size(pos2(x, top), vec2(more_width, PILL_HEIGHT));
+        painter.rect_filled(more_rect, PILL_RADIUS, palette.surface);
+        painter.rect_stroke(
+            more_rect,
+            PILL_RADIUS,
+            Stroke::new(1.0, palette.outline),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(
+                more_rect.center().x - more_galley.size().x / 2.0,
+                more_rect.center().y - more_galley.size().y / 2.0,
+            ),
+            more_galley,
+            palette.secondary,
+        );
+    }
+    drawn
+}
 
 /// Stable label-chip id used by interaction tests.
 pub fn chip_id(label: &str) -> egui::Id {
@@ -48,6 +224,21 @@ pub fn label_row_id(id: &str) -> egui::Id {
 /// Stable id for a colour swatch, in the manager and in a row being edited.
 pub fn swatch_id(hex: &str) -> egui::Id {
     egui::Id::unique(("label-swatch", hex))
+}
+
+/// Stable id for a row's move-up button in the manager.
+pub fn move_up_id(id: &str) -> egui::Id {
+    egui::Id::unique(("label-move-up", id))
+}
+
+/// Stable id for a row's move-down button in the manager.
+pub fn move_down_id(id: &str) -> egui::Id {
+    egui::Id::unique(("label-move-down", id))
+}
+
+/// Stable id for a local row's promote-to-WhatsApp button in the manager.
+pub fn promote_id(id: &str) -> egui::Id {
+    egui::Id::unique(("label-promote", id))
 }
 
 /// Reads a `#rrggbb` colour, falling back to the theme accent.
@@ -108,7 +299,15 @@ pub fn chip_row(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             ui.add_space(4.0);
         });
     });
-    widgets::fade_hidden_chips(ui, &row, rtl, palette.panel);
+    widgets::chip_scroll_controls(
+        ui,
+        palette,
+        app.locale,
+        "label-chips",
+        &row,
+        super::chats::CHIP_FADE,
+        [Stop::LabelScrollLeft, Stop::LabelScrollRight],
+    );
     ui.ctx()
         .data_mut(|data| data.insert_temp(chip_row_id(), row.inner_rect));
 }
@@ -168,41 +367,41 @@ fn label_chips(app: &mut App, ui: &mut egui::Ui, palette: &Palette, rtl: bool) {
 /// The labels a chat wears, as a submenu of the chat's context menu.
 pub fn chat_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
     let locale = app.locale;
-    let manage = gettext(locale, "Manage labels…");
     super::menu::submenu(ui, Icon::Tag, &gettext(locale, "Labels"), |ui| {
-        let labels: Vec<(String, String, bool)> = app
-            .labels
-            .iter()
-            .map(|label| {
-                (
-                    label.id.clone(),
-                    label.name.clone(),
-                    app.chat_wears(chat, &label.id),
-                )
-            })
-            .collect();
-        for (id, name, worn) in labels {
-            let icon = if worn { Some(Icon::Check) } else { None };
-            if super::menu::item(ui, icon, &name) {
-                let mut next: Vec<String> = chat.labels.clone();
-                if worn {
-                    next.retain(|label| label != &id);
-                } else {
-                    next.push(id);
-                }
-                app.actions.push(Action::SetChatLabels {
-                    chat: chat.id.clone(),
-                    labels: next,
-                });
-            }
-        }
-        if !app.labels.is_empty() {
-            ui.separator();
-        }
-        if super::menu::item(ui, Some(Icon::Pencil), &manage) {
-            app.actions.push(Action::ShowDialog(Dialog::Labels));
-        }
+        chat_items(app, ui, chat);
     });
+}
+
+/// Both the chat row and the keyboard shortcut use the same checks and actions.
+pub(super) fn chat_items(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
+    let manage = gettext(app.locale, "Manage labels…");
+    let labels: Vec<(String, String, bool)> = app
+        .labels
+        .iter()
+        .map(|label| {
+            (
+                label.id.clone(),
+                label.name.clone(),
+                app.chat_wears(chat, &label.id),
+            )
+        })
+        .collect();
+    for (id, name, worn) in labels {
+        let icon = if worn { Some(Icon::Check) } else { None };
+        if super::menu::item(ui, icon, &name) {
+            app.actions.push(Action::ToggleChatLabel {
+                chat: chat.id.clone(),
+                label: id,
+                assigned: !worn,
+            });
+        }
+    }
+    if !app.labels.is_empty() {
+        ui.separator();
+    }
+    if super::menu::item(ui, Some(Icon::Pencil), &manage) {
+        app.actions.push(Action::ShowDialog(Dialog::Labels));
+    }
 }
 
 /// The manager: create, rename, recolour and delete labels.
@@ -230,15 +429,18 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             }
         });
     });
-    theme::paragraph(
-        ui,
+    let subtitle = if app.settings.sync_whatsapp_lists {
         gettext(
             locale,
-            "Labels stay on this computer. They do not reach your phone or anyone you chat with.",
-        ),
-        theme::regular(12.5),
-        palette.dim,
-    );
+            "WhatsApp lists sync with your phone. Local labels stay on this computer.",
+        )
+    } else {
+        gettext(
+            locale,
+            "WhatsApp Lists sync is off in Settings. Labels stay on this computer.",
+        )
+    };
+    theme::paragraph(ui, subtitle, theme::regular(12.5), palette.dim);
     ui.add_space(14.0);
 
     let full = app.labels.len() >= crate::archive::LABEL_LIMIT;
@@ -280,6 +482,17 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                 create(app);
             }
         });
+        if app.settings.sync_whatsapp_lists {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut app.label_create_synced,
+                    egui::RichText::new(gettext(locale, "Sync as WhatsApp List"))
+                        .font(theme::regular(12.5))
+                        .color(palette.secondary),
+                );
+            });
+        }
     }
 
     ui.add_space(8.0);
@@ -309,9 +522,13 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         );
         return;
     }
+    let total = wearing.len();
+    let sync_enabled = app.settings.sync_whatsapp_lists;
     let mut save: Option<(String, String, String)> = None;
+    let mut reorder: Option<(String, bool)> = None;
+    let mut promote: Option<String> = None;
     let mut delete: Option<String> = None;
-    for (label, count) in wearing {
+    for (index, (label, count)) in wearing.into_iter().enumerate() {
         let rect = ui
             .allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover())
             .0;
@@ -368,19 +585,12 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             CornerRadius::same(4),
             color_of(palette, &label.color_hex),
         );
-        let name = widgets::line(
-            ui,
-            &label.name,
-            theme::medium(13.5),
-            palette.text,
-            (rect.width() - 140.0).max(40.0),
-            1,
-        );
-        name.paint(
-            ui,
-            pos2(rect.left() + 24.0, rect.center().y - 8.0),
-            palette.text,
-        );
+
+        let can_promote = !label.synced && sync_enabled;
+        let button_step = 24.0;
+        let button_count = if can_promote { 5.0 } else { 4.0 };
+        let controls_left = rect.right() - button_count * button_step - 4.0;
+
         let worn =
             ngettext(locale, "{} chat", "{} chats", count as u32).replace("{}", &count.to_string());
         let worn_width = ui
@@ -388,16 +598,178 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             .bidi_layout_no_wrap(worn.clone(), theme::regular(12.0), palette.dim)
             .size()
             .x;
+        let worn_x = controls_left - 8.0 - worn_width;
         let worn_line = widgets::line(ui, &worn, theme::regular(12.0), palette.dim, worn_width, 1);
-        worn_line.paint(
-            ui,
-            pos2(rect.right() - 62.0 - worn_width, rect.center().y - 7.0),
-            palette.dim,
+        worn_line.paint(ui, pos2(worn_x, rect.center().y - 7.0), palette.dim);
+
+        let badge_text = if label.synced {
+            gettext(locale, "WhatsApp")
+        } else {
+            gettext(locale, "Local")
+        };
+        let (badge_bg, badge_border, badge_fg) = if label.synced {
+            (
+                palette.accent.gamma_multiply(0.16),
+                palette.accent.gamma_multiply(0.35),
+                palette.accent,
+            )
+        } else {
+            (palette.surface_active, palette.outline, palette.secondary)
+        };
+        let badge_galley = ui.painter().bidi_layout_no_wrap(
+            badge_text.into_owned(),
+            theme::medium(10.5),
+            badge_fg,
         );
-        let edit_rect =
-            Rect::from_min_size(rect.right_center() + vec2(-54.0, -11.0), vec2(24.0, 22.0));
+        let badge_width = badge_galley.size().x + 12.0;
+        let badge_height = 17.0;
+
+        let name_left = rect.left() + 24.0;
+        let max_name_width = (worn_x - name_left - badge_width - 14.0).max(40.0);
+        let name = widgets::line(
+            ui,
+            &label.name,
+            theme::medium(13.5),
+            palette.text,
+            max_name_width,
+            1,
+        );
+        let name_width = name.size().x.min(max_name_width);
+        name.paint(ui, pos2(name_left, rect.center().y - 8.0), palette.text);
+
+        let badge_rect = Rect::from_min_size(
+            pos2(
+                name_left + name_width + 6.0,
+                rect.center().y - badge_height * 0.5,
+            ),
+            vec2(badge_width, badge_height),
+        );
+        ui.painter().rect(
+            badge_rect,
+            CornerRadius::same(9),
+            badge_bg,
+            Stroke::new(1.0, badge_border),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            pos2(
+                badge_rect.left() + 6.0,
+                badge_rect.center().y - badge_galley.size().y * 0.5,
+            ),
+            badge_galley,
+            badge_fg,
+        );
+
+        let mut cursor_x = rect.right() - 28.0;
         let delete_rect =
-            Rect::from_min_size(rect.right_center() + vec2(-28.0, -11.0), vec2(24.0, 22.0));
+            Rect::from_min_size(pos2(cursor_x, rect.center().y - 11.0), vec2(24.0, 22.0));
+        cursor_x -= button_step;
+        let edit_rect =
+            Rect::from_min_size(pos2(cursor_x, rect.center().y - 11.0), vec2(24.0, 22.0));
+        cursor_x -= button_step;
+        let down_rect =
+            Rect::from_min_size(pos2(cursor_x, rect.center().y - 11.0), vec2(24.0, 22.0));
+        cursor_x -= button_step;
+        let up_rect = Rect::from_min_size(pos2(cursor_x, rect.center().y - 11.0), vec2(24.0, 22.0));
+
+        if can_promote {
+            cursor_x -= button_step;
+            let promote_rect =
+                Rect::from_min_size(pos2(cursor_x, rect.center().y - 11.0), vec2(24.0, 22.0));
+            let promote_btn = ui.interact(promote_rect, promote_id(&label.id), Sense::click());
+            let tip = gettext(locale, "Sync as WhatsApp List");
+            promote_btn
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip.as_ref()));
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(promote_id(&label.id), promote_rect));
+            theme::paint_icon(
+                ui,
+                Icon::Smartphone,
+                promote_rect,
+                14.0,
+                if promote_btn.hovered() {
+                    palette.accent
+                } else {
+                    palette.secondary
+                },
+            );
+            if promote_btn.clicked() {
+                promote = Some(label.id.clone());
+            }
+            promote_btn.bidi_hover_text(tip.as_ref());
+        }
+
+        let can_up = index > 0;
+        let up_btn = ui.interact(
+            up_rect,
+            move_up_id(&label.id),
+            if can_up {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        let up_tip = gettext(locale, "Move up");
+        up_btn
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_up, up_tip.as_ref()));
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(move_up_id(&label.id), up_rect));
+        theme::paint_icon(
+            ui,
+            Icon::ChevronUp,
+            up_rect,
+            14.0,
+            if !can_up {
+                palette.dim.gamma_multiply(0.45)
+            } else if up_btn.hovered() {
+                palette.text
+            } else {
+                palette.secondary
+            },
+        );
+        if can_up && up_btn.clicked() {
+            reorder = Some((label.id.clone(), true));
+        }
+        if can_up {
+            up_btn.bidi_hover_text(up_tip.as_ref());
+        }
+
+        let can_down = index + 1 < total;
+        let down_btn = ui.interact(
+            down_rect,
+            move_down_id(&label.id),
+            if can_down {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        let down_tip = gettext(locale, "Move down");
+        down_btn.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, can_down, down_tip.as_ref())
+        });
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(move_down_id(&label.id), down_rect));
+        theme::paint_icon(
+            ui,
+            Icon::ChevronDown,
+            down_rect,
+            14.0,
+            if !can_down {
+                palette.dim.gamma_multiply(0.45)
+            } else if down_btn.hovered() {
+                palette.text
+            } else {
+                palette.secondary
+            },
+        );
+        if can_down && down_btn.clicked() {
+            reorder = Some((label.id.clone(), false));
+        }
+        if can_down {
+            down_btn.bidi_hover_text(down_tip.as_ref());
+        }
+
         let edit = ui.interact(
             edit_rect,
             egui::Id::unique(("label-edit", &label.id)),
@@ -451,6 +823,12 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             color_hex,
         });
     }
+    if let Some((id, up)) = reorder {
+        app.actions.push(Action::ReorderLabel { id, up });
+    }
+    if let Some(id) = promote {
+        app.actions.push(Action::PromoteLabelToWhatsApp(id));
+    }
     if let Some(id) = delete {
         app.actions.push(Action::DeleteLabel(id));
     }
@@ -468,7 +846,12 @@ fn create(app: &mut App) {
         return;
     }
     let color_hex = app.label_color.clone();
-    app.actions.push(Action::CreateLabel { name, color_hex });
+    let sync = app.settings.sync_whatsapp_lists && app.label_create_synced;
+    app.actions.push(Action::CreateLabel {
+        name,
+        color_hex,
+        sync,
+    });
 }
 
 /// The next preset colour after this one, so a click always changes something.
@@ -531,6 +914,7 @@ mod tests {
             name: name.to_owned(),
             color_hex: "#22c55e".to_owned(),
             created_at: 1,
+            synced: false,
         }
     }
 
@@ -644,5 +1028,150 @@ mod tests {
         for hex in PRESET_COLORS {
             assert_ne!(color_name(Locale::English, hex), "Colour", "{hex}");
         }
+    }
+
+    #[test]
+    fn labeled_chat_row_expands_for_mini_pills() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
+        app.labels = vec![
+            label("label-1", "ICN"),
+            label("label-2", "[Kuliah]"),
+            label("label-3", "Kelas"),
+        ];
+        let mut plain = Chat::new("100@s.whatsapp.net".into(), "Plain".into());
+        plain.last_activity = 100;
+        let mut tagged = Chat::new("200@s.whatsapp.net".into(), "Tagged".into());
+        tagged.last_activity = 200;
+        tagged.labels = vec!["label-2".into(), "label-1".into(), "missing-label".into()];
+        app.chats = vec![tagged.clone(), plain.clone()];
+
+        let resolved: Vec<&str> = chat_labels(&app, &tagged)
+            .into_iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(resolved, vec!["ICN", "[Kuliah]"]);
+
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 480.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            crate::ui::chats::show(&mut app, ui);
+        });
+        output.textures_delta.clear();
+
+        let plain_rect = ctx
+            .data(|data| data.get_temp::<Rect>(crate::ui::chats::chat_row_id(&plain.id)))
+            .expect("plain chat row is drawn");
+        let tagged_rect = ctx
+            .data(|data| data.get_temp::<Rect>(crate::ui::chats::chat_row_id(&tagged.id)))
+            .expect("tagged chat row is drawn");
+        assert_eq!(plain_rect.height(), theme::ROW_HEIGHT);
+        assert_eq!(
+            tagged_rect.height(),
+            theme::ROW_HEIGHT + CARD_PILL_ROW_EXTRA
+        );
+
+        // Turning off `show_label_pills` hides the pill row and restores the compact row height.
+        app.settings.show_label_pills = false;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 480.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            crate::ui::chats::show(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let tagged_hidden_rect = ctx
+            .data(|data| data.get_temp::<Rect>(crate::ui::chats::chat_row_id(&tagged.id)))
+            .expect("tagged chat row is drawn when pills are disabled");
+        assert_eq!(tagged_hidden_rect.height(), theme::ROW_HEIGHT);
+    }
+
+    #[test]
+    fn max_label_pills_caps_visible_badges_and_keeps_auto_default() {
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        let items = [
+            label("l-1", "Work"),
+            label("l-2", "VIP"),
+            label("l-3", "School"),
+            label("l-4", "Family"),
+        ];
+        let refs: Vec<&Label> = items.iter().collect();
+
+        let mut drawn_auto = 0;
+        let mut drawn_one = 0;
+        let mut drawn_two = 0;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 120.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            drawn_auto = paint_card_pills(ui, &palette, &refs, None, 0.0, 420.0, 0.0);
+            drawn_one = paint_card_pills(ui, &palette, &refs, Some(1), 0.0, 420.0, 24.0);
+            drawn_two = paint_card_pills(ui, &palette, &refs, Some(2), 0.0, 420.0, 48.0);
+        });
+        output.textures_delta.clear();
+
+        assert_eq!(drawn_auto, 4);
+        assert_eq!(drawn_one, 1);
+        assert_eq!(drawn_two, 2);
+    }
+
+    #[test]
+    fn manager_offers_reorder_and_promote_actions() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
+        let mut synced = label("l-wa", "VIP");
+        synced.synced = true;
+        let local = label("l-local", "Scratch");
+        app.labels = vec![synced, local];
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+
+        let draw_manager = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(520.0, 360.0))),
+                events,
+                ..Default::default()
+            };
+            let palette = app.palette;
+            let mut output = ctx.run_ui(input, |ui| {
+                manager(app, ui, &palette);
+            });
+            output.textures_delta.clear();
+        };
+
+        draw_manager(&mut app, Vec::new());
+        let up_rect = ctx
+            .data(|data| data.get_temp::<Rect>(move_up_id("l-local")))
+            .expect("move up button drawn");
+        let promote_rect = ctx
+            .data(|data| data.get_temp::<Rect>(promote_id("l-local")))
+            .expect("promote button drawn for local label");
+        assert!(
+            ctx.data(|data| data.get_temp::<Rect>(promote_id("l-wa")))
+                .is_none(),
+            "synced WhatsApp list does not show promote button"
+        );
+
+        draw_manager(&mut app, click(up_rect.center()));
+        assert!(app.actions.contains(&Action::ReorderLabel {
+            id: "l-local".into(),
+            up: true,
+        }));
+
+        app.actions.clear();
+        draw_manager(&mut app, click(promote_rect.center()));
+        assert!(
+            app.actions
+                .contains(&Action::PromoteLabelToWhatsApp("l-local".into()))
+        );
     }
 }

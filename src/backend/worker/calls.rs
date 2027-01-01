@@ -27,6 +27,9 @@ pub(super) struct CallRuntime {
     pub(super) frames: Option<async_channel::Receiver<VideoTick>>,
     /// Whether the media-plane watcher was started for this call's handle.
     watching: bool,
+    /// Whether the system's dialog for what to share is open, so a second press does not open
+    /// another.
+    picking_screen: bool,
     /// The snapshot the UI was last handed, so the periodic check publishes only real changes.
     last: CallUpdate,
 }
@@ -54,6 +57,7 @@ impl CallRuntime {
             events,
             frames,
             watching: false,
+            picking_screen: false,
             last,
         }
     }
@@ -70,6 +74,7 @@ impl CallRuntime {
             events,
             frames,
             watching: false,
+            picking_screen: false,
             last,
         }
     }
@@ -571,6 +576,16 @@ impl Worker {
     }
 
     pub(super) async fn set_call_camera(&mut self, on: bool) {
+        // The screen has the picture while it is shared, and the camera button is off then; a
+        // press queued before the window knew of the share must not take the capture over.
+        if self
+            .call
+            .as_ref()
+            .is_some_and(|runtime| runtime.call.sharing_screen())
+        {
+            log::info!("[CALL] camera press ignored while the screen is shared");
+            return;
+        }
         let outcome = match self.call.as_mut() {
             Some(runtime) => {
                 if on && !runtime.call.is_video() {
@@ -609,6 +624,89 @@ impl Worker {
             Err(error) => {
                 log::error!("[CALL] the camera could not be toggled: {error}");
                 self.emit(Event::Error(error.to_string()));
+            }
+        }
+    }
+
+    /// Starts or stops sharing our screen. Starting opens the system's own dialog for what to
+    /// share, on a task of its own: the dialog stays open for as long as the person takes, and the
+    /// worker has messages and the call itself to serve meanwhile. Its answer comes back as
+    /// [`Command::CallScreenPicked`].
+    pub(super) async fn set_call_screen_share(&mut self, on: bool) {
+        let Some(runtime) = self.call.as_mut() else {
+            return;
+        };
+        if !on {
+            // The capture ends here even without a connection; the peer is told when there is one.
+            let client = self.client.clone();
+            match runtime.call.stop_screen_share(client.as_deref()).await {
+                Ok(update) => self.emit_call(update),
+                Err(error) => {
+                    log::error!("[CALL] the screen share could not be stopped: {error}");
+                    self.emit(Event::Error(error.to_string()));
+                }
+            }
+            return;
+        }
+        if runtime.picking_screen || !runtime.call.phase().is_connected() {
+            return;
+        }
+        runtime.picking_screen = true;
+        let generation = runtime.call.generation();
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let picked = crate::screen::pick().await;
+            let _ = commands.send(Command::CallScreenPicked { generation, picked });
+        });
+    }
+
+    /// The system's dialog closed: share what it chose, if the call it was opened for is still
+    /// the one up. A dialog dismissed without choosing changes nothing and says nothing.
+    pub(super) async fn call_screen_picked(
+        &mut self,
+        generation: u64,
+        picked: Result<crate::screen::Selection, crate::screen::PickError>,
+    ) {
+        let Some(runtime) = self.call.as_mut() else {
+            return;
+        };
+        if runtime.call.generation() != generation {
+            // The call this was for ended: dropping the choice lets the system's session go.
+            return;
+        }
+        runtime.picking_screen = false;
+        let selection = match picked {
+            Ok(selection) => selection,
+            Err(crate::screen::PickError::Cancelled) => return,
+            Err(crate::screen::PickError::Failed(reason)) => {
+                log::warn!("[CALL] the screen could not be chosen: {reason}");
+                self.emit(Event::Error(
+                    crate::i18n::gettext(self.locale, "The screen could not be shared: {error}")
+                        .replace("{error}", &reason),
+                ));
+                return;
+            }
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if !runtime.call.phase().is_live() {
+            return;
+        }
+        match runtime.call.start_screen_share(&client, selection).await {
+            Ok(frames) => {
+                if frames.is_some() {
+                    runtime.frames = frames;
+                }
+                let update = runtime.call.update();
+                self.emit_call(update);
+            }
+            Err(error) => {
+                log::error!("[CALL] the screen could not be shared: {error}");
+                self.emit(Event::Error(
+                    crate::i18n::gettext(self.locale, "The screen could not be shared: {error}")
+                        .replace("{error}", &error.to_string()),
+                ));
             }
         }
     }
@@ -731,7 +829,15 @@ impl Worker {
                     handle.request_peer_keyframe(KeyframeUrgency::Coalesced);
                 }
             }
-            VideoTick::Local(image) => {
+            VideoTick::Local(image, screen) => {
+                // A frame still queued from the source the call just left is not this one.
+                let sharing = self
+                    .call
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.call.sharing_screen());
+                if screen != sharing {
+                    return;
+                }
                 self.emit(Event::CallVideo {
                     local: Some(image),
                     remote: None,
@@ -813,17 +919,19 @@ impl Worker {
             return;
         }
         if !calls::is_offer(action) {
+            // The end of a call that never rang here, such as one that came while ZapFast was
+            // closed. whatsapp-rust has no `CallEndedElsewhere` for it: only this stanza says
+            // that another device took the call.
+            if let (Some(outcome), Some(at)) = (calls::ended_elsewhere(action), incoming.timestamp)
+            {
+                self.elsewhere_call_entry(&incoming.from, action.call_id(), at.as_secs(), outcome);
+            }
             return;
         }
         // An offer for a call this account started on another device is not a call to answer here:
         // starting a group call on the phone and inviting someone must not ring the laptop (#1163).
         // An invitation someone else started names them as its creator and still rings below.
         if self.is_me(&self.canonical(action.call_creator())) {
-            log::info!(
-                "[CALL] ignoring an offer for a call this account started call_id={} group={}",
-                action.call_id(),
-                calls::offer_is_group(incoming)
-            );
             return;
         }
         // A group call this device cannot join yet rings on the phone alone. Nothing goes back to
@@ -1028,6 +1136,18 @@ impl Worker {
             {
                 log::warn!("[CALL] the peer was not told the camera stopped: {error}");
             }
+            // The desktop's own stop control ends a share without a word to us.
+            let client = self.client.clone();
+            if runtime.call.screen_stalled() {
+                // This tells the peer too; what it cannot tell waits for the next check rather
+                // than a second wait now.
+                if let Err(error) = runtime.call.stop_screen_share(client.as_deref()).await {
+                    log::warn!("[CALL] the screen share ended badly: {error}");
+                }
+            } else {
+                // What an ended share left untold, told again while the call lasts.
+                runtime.call.retry_screen_stop(client.as_deref()).await;
+            }
         }
         if !lost.is_empty() {
             // Worded by the call screen, which knows the reader's language; the log says it plainly.
@@ -1170,9 +1290,19 @@ impl Worker {
             forwarded: false,
             thumbnail: None,
         };
+        // An entry the call already has takes this one's time with the rest: a call first heard
+        // of as it ended was filed at its end.
         if let Err(error) = self
             .archive
             .insert_with_call_log_state(&message, None, backfill)
+            .and_then(|()| {
+                self.archive.restamp(
+                    &message.chat,
+                    &message.id,
+                    message.from_me,
+                    message.timestamp,
+                )
+            })
         {
             log::warn!("[CALL] a call entry could not be filed: {error}");
             return;
@@ -1214,10 +1344,7 @@ impl Worker {
         }
         let mut moved = false;
         for (chat, _) in elsewhere.into_iter().filter(|(_, group)| !group) {
-            if let Err(error) = self.archive.keep_call_cleared(id, &chat, &entry.chat) {
-                log::warn!("[CALL] a cleared call may be listed again: {error}");
-            }
-            match self.archive.delete_message(&chat, id) {
+            match self.archive.retire_call_notice(&chat, &entry.chat, id) {
                 Ok(_) => {
                     self.emit(Event::MessageDeleted {
                         chat: chat.clone(),
@@ -1359,13 +1486,37 @@ impl Worker {
         if matches!(call.from.server, whatsapp_rust::prelude::Server::Call) {
             return;
         }
+        let timestamp = call.timestamp.as_secs();
+        // The notice only says that the call did not ring here. An entry the call already has
+        // knows at least that much, and can say that it was answered on the phone. One filed
+        // from the call's end moves to when it rang, which only the notice tells.
+        let Some(filed) = self.filed_call(&call.call_id) else {
+            return;
+        };
+        if !filed.is_empty() {
+            for mut message in filed {
+                let elsewhere = matches!(
+                    message.content,
+                    Content::Call {
+                        status: calls::CallOutcome::AnsweredElsewhere
+                            | calls::CallOutcome::DeclinedElsewhere,
+                        ..
+                    }
+                );
+                if elsewhere && timestamp < message.timestamp {
+                    message.timestamp = timestamp;
+                    self.refile_call(message);
+                }
+            }
+            return;
+        }
         let chat = self.canonical(&call.from);
         self.file_call_entry(CallEntry {
             chat,
             caller: None,
             call_id: call.call_id.clone(),
             from_me: false,
-            timestamp: call.timestamp.as_secs(),
+            timestamp,
             video: false,
             status: calls::CallOutcome::Missed,
             duration: 0,
@@ -1373,6 +1524,111 @@ impl Worker {
             // The notice names nobody on the call.
             participants: None,
         });
+    }
+
+    /// Files a call that never rang here and that another of the account's
+    /// devices answered or declined. The offer of a call that came while
+    /// ZapFast was closed is filed as missed when it arrives; this corrects
+    /// that entry.
+    pub(super) fn elsewhere_call_entry(
+        &mut self,
+        from: &Jid,
+        call_id: &str,
+        timestamp: i64,
+        status: calls::CallOutcome,
+    ) {
+        let Some(filed) = self.filed_call(call_id) else {
+            return;
+        };
+        if filed.is_empty() {
+            // As for a missed call, `@call` is no chat to file it in.
+            if !matches!(from.server, whatsapp_rust::prelude::Server::Call) {
+                let chat = self.canonical(from);
+                self.file_call_entry(CallEntry {
+                    chat,
+                    caller: None,
+                    call_id: call_id.to_owned(),
+                    from_me: false,
+                    timestamp,
+                    video: false,
+                    status,
+                    duration: 0,
+                    group: false,
+                    participants: None,
+                });
+            }
+            return;
+        }
+        for mut message in filed {
+            let Content::Call {
+                status: was,
+                participants,
+                ..
+            } = &mut message.content
+            else {
+                continue;
+            };
+            // Any other entry, such as the phone's own record, knows more.
+            if *was != calls::CallOutcome::Missed {
+                continue;
+            }
+            *was = status;
+            // A missed group call counted the others on it, not this account.
+            if account_was_on_call(status) {
+                *participants = participants.map(|count| count + 1);
+            }
+            self.refile_call(message);
+        }
+    }
+
+    /// Stores a changed call entry and shows it.
+    fn refile_call(&mut self, message: Message) {
+        if let Err(error) = self
+            .archive
+            .insert_with_call_log_state(&message, None, false)
+            .and_then(|()| {
+                self.archive.restamp(
+                    &message.chat,
+                    &message.id,
+                    message.from_me,
+                    message.timestamp,
+                )
+            })
+        {
+            log::warn!("[CALL] a call entry could not be corrected: {error}");
+            return;
+        }
+        let chat = message.chat.clone();
+        self.emit(Event::Messages {
+            chat: chat.clone(),
+            messages: vec![message],
+            older: false,
+            complete: false,
+        });
+        self.emit_chat(&chat);
+    }
+
+    /// ZapFast's own entries for the call `call_id`, whichever chat has them; `None` when they
+    /// could not be read, which is not the same as having none.
+    fn filed_call(&self, call_id: &str) -> Option<Vec<Message>> {
+        let id = format!("{}{call_id}", crate::model::CALL_ENTRY_PREFIX);
+        let filed = self
+            .archive
+            .call_entry_elsewhere(&id, "")
+            .and_then(|chats| {
+                chats
+                    .into_iter()
+                    .filter_map(|(chat, _)| {
+                        let message = self.archive.message(&chat, &id).transpose()?;
+                        Some(message.map(|message| Message { chat, ..message }))
+                    })
+                    .collect()
+            });
+        filed
+            .inspect_err(|error| {
+                log::warn!("[CALL] the call's entries could not be read: {error}");
+            })
+            .ok()
     }
 
     /// Files a call from the phone's call log: synced as it happens, or sent
@@ -1461,8 +1717,34 @@ impl Worker {
         }
     }
 
+    pub(super) fn remove_call_log_entry(&mut self, chat: &str, message: &str) {
+        let chat = if chat == crate::model::CALL_LINK_CHAT {
+            chat.to_owned()
+        } else {
+            self.canonical_str(chat)
+        };
+        match self.archive.remove_call_log_entry(&chat, message) {
+            Ok(Some(entries)) => self.emit(Event::CallLog {
+                entries,
+                session: self.account_session,
+            }),
+            Ok(None) => self.emit(Event::CallLogRemoveFailed),
+            Err(error) => {
+                log::warn!("[CALL] the call could not be removed from the list: {error}");
+                self.emit(Event::CallLogRemoveFailed);
+            }
+        }
+    }
+
     /// Hands the Calls page this account's calls.
     pub(super) fn emit_call_log(&mut self) {
+        if self.pending_session_clear {
+            self.emit(Event::CallLog {
+                entries: Vec::new(),
+                session: self.account_session,
+            });
+            return;
+        }
         match self.archive.call_log(crate::archive::CALL_LOG_LIMIT) {
             Ok(entries) => self.emit(Event::CallLog {
                 entries,
@@ -2170,6 +2452,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_individual_call_updates_the_list_without_changing_the_chat() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        let chat = "15550002222@s.whatsapp.net";
+        for (call_id, timestamp) in [("first-call", 100), ("second-call", 400)] {
+            worker.file_call_entry(CallEntry {
+                chat: chat.into(),
+                caller: None,
+                call_id: call_id.into(),
+                from_me: false,
+                timestamp,
+                video: false,
+                status: calls::CallOutcome::Missed,
+                duration: 0,
+                group: false,
+                participants: None,
+            });
+        }
+        assert_eq!(worker.archive.call_log(10).unwrap().len(), 2);
+        let message = format!("{}first-call", crate::model::CALL_ENTRY_PREFIX);
+        let _ = events.try_iter().count();
+
+        let session = worker.account_session;
+        worker
+            .handle_command(Command::RemoveCallLogEntry {
+                chat: chat.into(),
+                message: message.clone(),
+                session: session + 1,
+            })
+            .await;
+        assert_eq!(worker.archive.call_log(10).unwrap().len(), 2);
+        assert!(events.try_iter().next().is_none());
+
+        worker
+            .handle_command(Command::RemoveCallLogEntry {
+                chat: chat.into(),
+                message: message.clone(),
+                session,
+            })
+            .await;
+
+        let events = events.try_iter().collect::<Vec<_>>();
+        assert!(
+            matches!(events.as_slice(), [Event::CallLog { entries, session: event_session }]
+            if *event_session == session && entries.len() == 1 && entries[0].timestamp == 400)
+        );
+        assert!(worker.archive.message(chat, &message).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_call_can_be_removed_after_the_contact_id_changes() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        let lid = "167650256810092";
+        let phone = "4917663430455";
+        let old_chat = format!("{lid}@lid");
+        let new_chat = format!("{phone}@s.whatsapp.net");
+        worker.file_call_entry(CallEntry {
+            chat: old_chat.clone(),
+            caller: None,
+            call_id: "translated-call".into(),
+            from_me: false,
+            timestamp: 100,
+            video: false,
+            status: calls::CallOutcome::Missed,
+            duration: 0,
+            group: false,
+            participants: None,
+        });
+        let id = worker.archive.call_log(10).unwrap().remove(0).id;
+        worker.learn_lid(lid, phone);
+        assert!(worker.archive.message(&old_chat, &id).unwrap().is_none());
+        assert!(worker.archive.message(&new_chat, &id).unwrap().is_some());
+        let _ = events.try_iter().count();
+
+        worker
+            .handle_command(Command::RemoveCallLogEntry {
+                chat: old_chat,
+                message: id.clone(),
+                session: worker.account_session,
+            })
+            .await;
+        assert!(matches!(events.try_iter().collect::<Vec<_>>().as_slice(),
+            [Event::CallLog { entries, .. }] if entries.is_empty()));
+        assert!(worker.archive.message(&new_chat, &id).unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn clear_call_log_command_refreshes_the_view_without_changing_the_chat() {
         let (mut worker, events, _, _) = super::super::receipt_tests::worker();
         let chat = "15550002222@s.whatsapp.net";
@@ -2238,6 +2606,51 @@ mod tests {
         assert_eq!(log[0].id, new_id);
         assert!(worker.archive.message(chat, &new_id).unwrap().is_some());
         assert!(worker.archive.message(chat, "old-call").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_late_phone_copy_keeps_one_hidden_call_and_leaves_the_new_call_alone() {
+        let (mut worker, _, _, _) = super::super::receipt_tests::worker();
+        let chat = "15550002222@s.whatsapp.net";
+        for (at, backfill) in [(90, false), (100, true)] {
+            let entry = |id: &str, timestamp| CallEntry {
+                chat: chat.into(),
+                caller: None,
+                call_id: id.into(),
+                from_me: false,
+                timestamp,
+                video: false,
+                status: calls::CallOutcome::Missed,
+                duration: 0,
+                group: false,
+                participants: None,
+            };
+            worker.file_call_entry(entry("desktop", at));
+            let mut phone = worker.archive.call_log(10).unwrap().remove(0);
+            worker.clear_call_log(100);
+            worker.file_call_entry(entry("new", 110));
+            let local = std::mem::replace(&mut phone.id, "phone".into());
+            worker
+                .archive
+                .insert_with_call_log_state(&phone, None, backfill)
+                .unwrap();
+            worker.retire_local_call_twins(&phone);
+            let visible = worker.archive.call_log(10).unwrap();
+            assert_eq!(visible.len(), 1);
+            assert!(visible[0].id.ends_with("new"));
+            assert!(worker.archive.message(chat, &local).unwrap().is_none());
+            assert!(worker.archive.message(chat, "phone").unwrap().is_some());
+            worker.clear_call_log(120);
+            assert!(worker.store_message(phone, None, None));
+            assert!(
+                worker
+                    .archive
+                    .message(chat, &visible[0].id)
+                    .unwrap()
+                    .is_some()
+            );
+            worker.archive.clear().unwrap();
+        }
     }
 
     #[tokio::test]
@@ -2579,6 +2992,168 @@ mod tests {
         assert_eq!(filed.len(), 1, "{filed:?}");
         assert_eq!(filed[0].chat, peer);
         assert!(filed[0].from_me);
+    }
+
+    /// The end of a call as its stanza says it, with the reason it gives.
+    fn terminate(from: &Jid, call_id: &str, at: i64, reason: Option<&str>) -> IncomingCall {
+        IncomingCall::builder()
+            .from(from.clone())
+            .stanza_id("STANZA".to_owned())
+            .timestamp(whatsapp_rust::wacore::time::from_secs(at).unwrap())
+            .offline(true)
+            .action(whatsapp_rust::types::call::CallAction::Terminate {
+                call_id: call_id.to_owned(),
+                call_creator: from.clone(),
+                reason: reason.map(str::to_owned),
+                duration: None,
+                audio_duration: None,
+            })
+            .build()
+    }
+
+    /// A call that came while ZapFast was closed and was answered or declined
+    /// on the phone is not left as missed: its offer is replayed as a missed
+    /// call's notice, and only the end that follows says what became of it.
+    #[tokio::test]
+    async fn a_call_dealt_with_on_the_phone_while_away_is_not_missed() {
+        use calls::CallOutcome as Status;
+        let caller: Jid = "4917000000002@s.whatsapp.net".parse().unwrap();
+        let at = 1_700_000_000;
+        let notice = whatsapp_rust::types::call::MissedCall::new(
+            caller.clone(),
+            "CALLAWAY".to_owned(),
+            whatsapp_rust::wacore::time::from_secs(at).unwrap(),
+            whatsapp_rust::types::call::MissedReason::Offline,
+        );
+        for (reason, expected) in [
+            (Some("accepted_elsewhere"), Status::AnsweredElsewhere),
+            (Some("rejected_elsewhere"), Status::DeclinedElsewhere),
+            (Some("timeout"), Status::Missed),
+            (None, Status::Missed),
+        ] {
+            for notice_first in [true, false] {
+                let (mut worker, events, _inbox, _wa) = super::super::receipt_tests::worker();
+                let end = terminate(&caller, "CALLAWAY", at + 5, reason);
+                if notice_first {
+                    worker.missed_call_entry(&notice);
+                    let _ = events.try_iter().count();
+                    worker.call_signaling(&end).await;
+                    // The open chat is told only of an entry that changed.
+                    let told = events
+                        .try_iter()
+                        .filter(|event| matches!(event, Event::Messages { .. }))
+                        .count();
+                    assert_eq!(told, usize::from(expected != Status::Missed), "{reason:?}");
+                } else {
+                    worker.call_signaling(&end).await;
+                    worker.missed_call_entry(&notice);
+                }
+                let filed = worker.archive.call_log(10).unwrap();
+                assert_eq!(filed.len(), 1, "{reason:?}, notice first: {notice_first}");
+                assert_eq!(filed[0].chat, caller.to_string());
+                assert_eq!(
+                    filed[0].timestamp, at,
+                    "{reason:?}, notice first: {notice_first}"
+                );
+                assert!(
+                    matches!(filed[0].content, Content::Call { status, .. } if status == expected),
+                    "{reason:?}, notice first: {notice_first}"
+                );
+            }
+        }
+    }
+
+    /// The phone's own record of a call says more than the notices about it:
+    /// neither a missed call's nor an end's writes over it, and it writes
+    /// over theirs.
+    #[tokio::test]
+    async fn the_phones_record_of_a_call_outlives_the_notices_about_it() {
+        let caller: Jid = "4917000000002@s.whatsapp.net".parse().unwrap();
+        let at = 1_700_000_000;
+        let notice = whatsapp_rust::types::call::MissedCall::new(
+            caller.clone(),
+            "CALLAWAY".to_owned(),
+            whatsapp_rust::wacore::time::from_secs(at).unwrap(),
+            whatsapp_rust::types::call::MissedReason::Offline,
+        );
+        let end = terminate(&caller, "CALLAWAY", at + 5, Some("accepted_elsewhere"));
+        let mut record = wa::CallLogRecord::default();
+        record.call_result = Some(wa::call_log_record::CallResult::CONNECTED);
+        record.start_time = Some(at);
+        record.duration = Some(75);
+        record.is_video = Some(true);
+        for (record_first, noticed) in [(true, true), (false, true), (false, false)] {
+            let (mut worker, _events, _inbox, _wa) = super::super::receipt_tests::worker();
+            if record_first {
+                worker.call_log_entry("CALLAWAY", Some(&caller), Some(false), &record, false);
+            }
+            if noticed {
+                worker.missed_call_entry(&notice);
+            }
+            worker.call_signaling(&end).await;
+            if !record_first {
+                worker.call_log_entry("CALLAWAY", Some(&caller), Some(false), &record, false);
+            }
+            let filed = worker.archive.call_log(10).unwrap();
+            assert_eq!(filed.len(), 1, "record first: {record_first}");
+            assert_eq!(filed[0].timestamp, at, "record first: {record_first}");
+            assert!(
+                matches!(
+                    filed[0].content,
+                    Content::Call {
+                        status: calls::CallOutcome::Answered,
+                        duration: 75,
+                        video: true,
+                        ..
+                    }
+                ),
+                "record first: {record_first}"
+            );
+        }
+    }
+
+    /// A group call filed as missed counted only the others on it. Answered
+    /// on the phone, this account was on it too; declined, it was not.
+    #[tokio::test]
+    async fn a_missed_group_call_answered_on_the_phone_counts_this_account() {
+        use calls::CallOutcome as Status;
+        let caller: Jid = "4917000000002@s.whatsapp.net".parse().unwrap();
+        let at = 1_700_000_000;
+        for (reason, known, expected) in [
+            ("accepted_elsewhere", Some(1), Some(2)),
+            ("rejected_elsewhere", Some(1), Some(1)),
+            ("accepted_elsewhere", None, None),
+        ] {
+            let (mut worker, _events, _inbox, _wa) = super::super::receipt_tests::worker();
+            worker.file_call_entry(CallEntry {
+                chat: "120363000000000001@g.us".to_owned(),
+                caller: Some(caller.to_string()),
+                call_id: "CALLGROUP".to_owned(),
+                from_me: false,
+                timestamp: at,
+                video: false,
+                status: Status::Missed,
+                duration: 0,
+                group: true,
+                participants: known,
+            });
+            // Twice, as a stanza can be delivered again.
+            for _ in 0..2 {
+                worker
+                    .call_signaling(&terminate(&caller, "CALLGROUP", at + 5, Some(reason)))
+                    .await;
+            }
+            let filed = worker.archive.call_log(10).unwrap();
+            assert_eq!(filed.len(), 1, "{reason}");
+            assert!(
+                matches!(
+                    filed[0].content,
+                    Content::Call { group: true, participants, status, .. }
+                        if participants == expected && status != Status::Missed
+                ),
+                "{reason}, known: {known:?}"
+            );
+        }
     }
 
     /// A missed group call's notice names only who rang; once the phone's log

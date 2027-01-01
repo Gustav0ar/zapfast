@@ -72,14 +72,10 @@ pub fn release_gif_animations(app: &App, ctx: &egui::Context) {
     }
 }
 
-/// The picker's content height in `room` points above the composer: its
-/// full height where it fits, never so short that the tabs lose their grid.
+/// The body scrolls when the composer leaves less room than a full picker.
 fn picker_height(room: f32) -> f32 {
-    room.clamp(MIN_HEIGHT, HEIGHT)
+    room.clamp(0.0, HEIGHT)
 }
-
-/// The shortest the picker gets in a short window.
-const MIN_HEIGHT: f32 = 160.0;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
     if app.picker == Some(PickerTab::Emoji) && app.reaction_target.is_none() {
@@ -101,42 +97,60 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let screen = ctx.content_rect();
+    let opened = super::anim::appear(ctx, area_id(), super::anim::OPEN);
+
+    let frame = 2.0 * (f32::from(FRAME_MARGIN) + 1.0);
+    let left = screen.left() + 8.0;
+    let width = (screen.width() - frame - 16.0).clamp(0.0, WIDTH);
     let x = anchor
         .left()
-        .clamp(screen.left() + 8.0, (screen.right() - WIDTH - 8.0).max(8.0));
+        .clamp(left, (screen.right() - width - frame - 8.0).max(left));
     // Clear of the whole composer panel (its reply or edit bar included),
     // with some room between, so the picker never sits on it.
     let composer_top = ctx
         .data(|data| data.get_temp::<egui::Rect>(super::composer_rect_id()))
         .map_or(anchor.top(), |composer| composer.top().min(anchor.top()));
-    // The frame adds its margin above and below the content's height. A
-    // short window gets a shorter picker, its contents scrolling, rather
-    // than one reaching over the composer.
-    let margins = 2.0 * f32::from(FRAME_MARGIN);
-    let height = picker_height(composer_top - GAP - margins - (screen.top() + 8.0));
-    let y = (composer_top - height - margins - GAP).max(screen.top() + 8.0);
+    let height = picker_height(composer_top - GAP - frame - screen.top() - 8.0);
+    let y = (composer_top - height - frame - GAP).max(screen.top() + 8.0);
     let area = egui::Area::new(area_id())
         .fixed_pos(pos2(x, y))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
+            ui.multiply_opacity(opened);
             Frame::new()
                 .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline))
+                .stroke(palette.edge())
                 .corner_radius(CornerRadius::same(theme::RADIUS + 4))
                 .inner_margin(Margin::same(FRAME_MARGIN))
                 .shadow(palette.float_shadow())
                 .show(ui, |ui| {
-                    ui.set_width(WIDTH);
+                    ui.set_width(width);
                     ui.set_height(height);
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    let body_height = height - 44.0;
+                    let body_height = (height - 44.0).max(0.0);
+                    let mut body = |ui: &mut egui::Ui| match tab {
+                        PickerTab::Emoji => emoji_tab(app, ui, &palette),
+                        PickerTab::Gifs => gif_tab(app, ui, &palette),
+                        PickerTab::Stickers => sticker_tab(app, ui, &palette),
+                    };
                     ui.allocate_ui_with_layout(
-                        vec2(WIDTH, body_height),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| match tab {
-                            PickerTab::Emoji => emoji_tab(app, ui, &palette),
-                            PickerTab::Gifs => gif_tab(app, ui, &palette),
-                            PickerTab::Stickers => sticker_tab(app, ui, &palette),
+                        vec2(width, body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            // On short windows even the GIF key form can be taller
+                            // than the space above the composer. Keep the tabs reachable.
+                            if body_height < 220.0 {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("short-picker")
+                                    .max_height(body_height)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.set_height(220.0);
+                                        body(ui);
+                                    });
+                            } else {
+                                body(ui);
+                            }
                         },
                     );
                     // Keep the tabs at the bottom when content is short.
@@ -145,9 +159,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     });
                 });
         });
+    // It grows from its bottom-left corner, by the composer's button, from
+    // wherever it was placed.
+    super::anim::grow_layer(
+        ctx,
+        egui::LayerId::new(egui::Order::Foreground, area_id()),
+        area.response.rect.left_bottom(),
+        opened,
+    );
     // Close on outside clicks, except on the toggle button, a sticker menu, or
-    // a dialog the picker opened.
-    let rect = area.response.rect;
+    // a dialog the picker opened. The rect is where the opening picker is
+    // drawn, not where it will settle.
+    let rect = on_screen(ctx, &area.response);
     let clicked_outside = !egui::Popup::is_any_open(ctx)
         && app.dialog.is_none()
         && ctx.input(|input| {
@@ -289,6 +312,44 @@ fn keywords(emoji: &emojis::Emoji) -> &'static str {
     KEYWORDS.get(emoji.as_str()).copied().unwrap_or_default()
 }
 
+fn normalize_arabic(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            // Diacritics (tashkeel), superscript alef, and tatweel.
+            '\u{0640}' | '\u{064B}'..='\u{065F}' | '\u{0670}' => {}
+            'أ' | 'إ' | 'آ' | 'ٱ' => out.push('ا'),
+            'ى' => out.push('ي'),
+            'ة' => out.push('ه'),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// An emoji's Arabic search keywords from Unicode CLDR, normalized for search
+/// and separated by " | ", or nothing for an emoji CLDR does not annotate.
+/// `scripts/update-emoji-keywords.py` regenerates the data.
+fn keywords_ar(emoji: &emojis::Emoji) -> &'static str {
+    static KEYWORDS: LazyLock<HashMap<&'static str, String>> = LazyLock::new(|| {
+        let by_plain: HashMap<&str, &str> = include_str!("../../assets/emoji/keywords-ar.tsv")
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .collect();
+        emojis::iter()
+            .filter_map(|emoji| {
+                let plain = crate::sticker_search::plain(emoji.as_str());
+                let raw = by_plain.get(plain.as_str())?;
+                Some((emoji.as_str(), normalize_arabic(raw)))
+            })
+            .collect()
+    });
+    KEYWORDS
+        .get(emoji.as_str())
+        .map(String::as_str)
+        .unwrap_or_default()
+}
+
 fn rows_for(
     query: &str,
     recent: &[String],
@@ -311,6 +372,10 @@ fn rows_for(
     if !query.is_empty() {
         // Every word of the query must be in the name, a shortcode or a
         // keyword: CLDR lists the words of a phrase as separate keywords.
+        let words: Vec<(&str, String)> = query
+            .split_whitespace()
+            .map(|word| (word, normalize_arabic(word)))
+            .collect();
         let mut found: Vec<(bool, &'static str)> = emoji::catalogue()
             .filter_map(|emoji| {
                 let name = emoji.name().to_lowercase();
@@ -321,9 +386,14 @@ fn rows_for(
                             .any(|code| code.to_lowercase().contains(word))
                 };
                 let keywords = keywords(emoji);
-                let mut words = query.split_whitespace();
-                let by_name = words.clone().all(named);
-                let found = by_name || words.all(|word| named(word) || keywords.contains(word));
+                let keywords_ar = keywords_ar(emoji);
+                let by_name = words.iter().all(|(word, _)| named(word));
+                let found = by_name
+                    || words.iter().all(|(word, ar_word)| {
+                        named(word)
+                            || keywords.contains(word)
+                            || (!ar_word.is_empty() && keywords_ar.contains(ar_word))
+                    });
                 found.then_some((by_name, emoji.as_str()))
             })
             .collect();
@@ -354,6 +424,101 @@ fn rows_for(
         );
     }
     rows
+}
+
+/// Small, self-contained emoji grid for the picture editor. It deliberately
+/// shares the app's offered emoji catalogue and category definitions.
+pub(crate) fn editor_emoji_grid(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    locale: crate::i18n::Locale,
+    query: &mut String,
+    recent: &[String],
+    category: &mut Option<emojis::Group>,
+) -> Option<String> {
+    let search_hint = gettext(locale, "Search emoji");
+    search_box(
+        ui,
+        locale,
+        palette,
+        "picture-editor-emoji-search",
+        query,
+        &search_hint,
+    );
+    let width = ui.available_width().max(CELL);
+    let columns = (width / CELL).floor().max(1.0) as usize;
+    let cell = width / columns as f32;
+    let mut emojis: Vec<&'static str> = if query.trim().is_empty() {
+        if let Some(group) = category {
+            group
+                .emojis()
+                .filter(|item| emoji::offered(item))
+                .map(|item| item.as_str())
+                .collect()
+        } else {
+            usable_recent(recent)
+                .into_iter()
+                .chain(emoji::catalogue().map(|item| item.as_str()))
+                .collect()
+        }
+    } else {
+        let needle = query.trim().to_lowercase();
+        emoji::catalogue()
+            .filter(|item| {
+                item.name().to_lowercase().contains(&needle)
+                    || item
+                        .shortcodes()
+                        .any(|code| code.to_lowercase().contains(&needle))
+            })
+            .map(|item| item.as_str())
+            .collect()
+    };
+    emojis.dedup();
+    let mut selected = None;
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for glyph in emojis {
+                let response = ui.add_sized(
+                    [cell, CELL],
+                    egui::Button::new(glyph)
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(egui::Stroke::NONE),
+                );
+                if response.clicked() {
+                    selected = Some(glyph.to_owned());
+                }
+            }
+        });
+    });
+    selected
+}
+
+pub(crate) fn editor_emoji_categories(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    locale: crate::i18n::Locale,
+    category: &mut Option<emojis::Group>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .selectable_label(category.is_none(), gettext(locale, "Recent"))
+            .clicked()
+        {
+            *category = None;
+        }
+        for (group, glyph, label) in CATEGORIES
+            .iter()
+            .filter_map(|(group, glyph, label)| group.map(|g| (g, *glyph, *label)))
+        {
+            let response = ui
+                .selectable_label(*category == Some(group), glyph)
+                .bidi_hover_text(label);
+            if response.clicked() {
+                *category = Some(group);
+            }
+        }
+    });
+    let _ = palette;
 }
 
 fn place_picker(screen: Rect, anchor: Option<Rect>, width: f32, height: f32) -> egui::Pos2 {
@@ -530,20 +695,18 @@ fn reaction_picker(app: &mut App, ctx: &egui::Context) {
     } else {
         place_picker(screen, menu, outer_width, outer_height)
     };
-    let preview = app
-        .conversations
-        .get(&chat)
-        .and_then(|conversation| conversation.message(&message))
-        .map(|message| {
-            (
-                app.display_name(&message.sender),
-                message.content.summary_in(app.locale),
-            )
-        });
+    let opened = super::anim::appear(ctx, reaction_area_id(), super::anim::OPEN);
+    super::anim::grow_layer(
+        ctx,
+        egui::LayerId::new(egui::Order::Foreground, reaction_area_id()),
+        pos + vec2(outer_width / 2.0, outer_height / 2.0),
+        opened,
+    );
     let area = egui::Area::new(reaction_area_id())
         .fixed_pos(pos)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
+            ui.multiply_opacity(opened);
             // Picker chrome stays LTR even in RTL chats, matching WhatsApp.
             ui.allocate_ui_with_layout(
                 vec2(outer_width, outer_height),
@@ -551,7 +714,7 @@ fn reaction_picker(app: &mut App, ctx: &egui::Context) {
                 |ui| {
                     Frame::new()
                         .fill(palette.overlay)
-                        .stroke(Stroke::new(1.0, palette.outline))
+                        .stroke(palette.edge())
                         .corner_radius(CornerRadius::same(theme::RADIUS + 4))
                         .inner_margin(Margin::same(FRAME_MARGIN))
                         .shadow(palette.float_shadow())
@@ -581,22 +744,7 @@ fn reaction_picker(app: &mut App, ctx: &egui::Context) {
                                     }
                                 });
                             });
-                            if let Some((name, summary)) = &preview {
-                                let line = widgets::line(
-                                    ui,
-                                    &format!("{name}: {summary}"),
-                                    theme::regular(12.0),
-                                    palette.secondary,
-                                    width,
-                                    1,
-                                );
-                                let (rect, _) = ui.allocate_exact_size(
-                                    vec2(width, line.size().y),
-                                    Sense::hover(),
-                                );
-                                line.paint(ui, rect.min, palette.secondary);
-                            }
-                            let body_height = HEIGHT - 100.0;
+                            let body_height = HEIGHT - 80.0;
                             ui.allocate_ui_with_layout(
                                 vec2(width, body_height),
                                 Layout::top_down(Align::Min),
@@ -641,7 +789,7 @@ fn reaction_picker(app: &mut App, ctx: &egui::Context) {
                 },
             );
         });
-    let rect = area.response.rect;
+    let rect = on_screen(ctx, &area.response);
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique("reaction-picker-rect"), rect));
     let clicked_outside = ctx.input(|input| {
         input.pointer.any_pressed()
@@ -714,6 +862,46 @@ fn category_tabs(
             }
         },
     );
+}
+
+/// The category a click on its tab chose, which stays the current one
+/// until the grid is scrolled away from where that jump left it. The last
+/// categories never reach the top of the grid, since the list ends first,
+/// so the scroll position alone would keep naming an earlier one.
+fn chosen_category(
+    ui: &egui::Ui,
+    scroll_salt: &str,
+    jump: Option<&'static str>,
+    reset: bool,
+    offset: f32,
+) -> Option<&'static str> {
+    let id = egui::Id::unique(("emoji-chosen", scroll_salt));
+    let previous = ui
+        .ctx()
+        .data(|data| data.get_temp::<(&'static str, Option<f32>)>(id));
+    if jump.is_some() {
+        // Show the tab as current on the next frame, not the next input.
+        ui.ctx().request_repaint();
+    }
+    let chosen = match (jump, previous) {
+        (Some(label), _) => Some((label, None)),
+        _ if reset => None,
+        // The frame after the jump: note where the grid landed.
+        (None, Some((label, None))) => Some((label, Some(offset))),
+        (None, Some((label, Some(landed)))) if (landed - offset).abs() < 1.0 => {
+            Some((label, Some(landed)))
+        }
+        _ => None,
+    };
+    ui.ctx().data_mut(|data| match chosen {
+        Some(chosen) => {
+            data.insert_temp(id, chosen);
+        }
+        None => {
+            data.remove::<(&'static str, Option<f32>)>(id);
+        }
+    });
+    chosen.map(|(label, _)| label)
 }
 
 fn visible_category(ui: &egui::Ui, scroll_salt: &str, query: &str) -> Option<&'static str> {
@@ -853,7 +1041,7 @@ fn emoji_grid(
     let offset = egui::scroll_area::State::load(ui.ctx(), scroll_id)
         .map_or(0.0, |state| state.clamped_offset().y);
     let visible_index = (offset / row_height).floor() as usize;
-    let visible_label = rows
+    let scrolled_to = rows
         .iter()
         .take(visible_index.saturating_add(1).min(rows.len()))
         .rev()
@@ -861,6 +1049,9 @@ fn emoji_grid(
             Row::Header(label) => Some(*label),
             Row::Emoji { .. } => None,
         });
+    let visible_label =
+        chosen_category(ui, scroll_salt, jump, newly_opened || query_changed, offset)
+            .or(scrolled_to);
     ui.ctx().data_mut(|data| {
         data.insert_temp(
             egui::Id::unique(("emoji-visible", scroll_salt)),
@@ -905,7 +1096,7 @@ fn emoji_grid(
                                     ui.painter().rect_stroke(
                                         rect.shrink(2.0),
                                         6.0,
-                                        Stroke::new(1.0, palette.accent),
+                                        palette.decor(Stroke::new(1.0, palette.accent)),
                                         egui::StrokeKind::Inside,
                                     );
                                 } else if response.hovered() {
@@ -944,6 +1135,37 @@ fn emoji_grid(
 #[cfg(test)]
 mod emoji_tests {
     use super::*;
+
+    /// A clicked tab stays current where the grid's end stops the scroll
+    /// short of its header, and gives way once the grid is scrolled.
+    #[test]
+    fn a_clicked_category_stays_current_until_the_grid_scrolls() {
+        let ctx = egui::Context::default();
+        let mut seen = Vec::new();
+        let mut frame = |jump: Option<&'static str>, reset: bool, offset: f32| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                seen.push(chosen_category(ui, "grid", jump, reset, offset));
+            });
+            output.textures_delta.clear();
+        };
+        frame(Some("Flags"), false, 100.0);
+        frame(None, false, 900.0);
+        frame(None, false, 900.0);
+        frame(None, false, 860.0);
+        frame(Some("Symbols"), false, 860.0);
+        frame(None, true, 0.0);
+        assert_eq!(
+            seen,
+            [
+                Some("Flags"),
+                Some("Flags"),
+                Some("Flags"),
+                None,
+                Some("Symbols"),
+                None
+            ]
+        );
+    }
 
     /// The pictures queued as a picker opens are what its grid's first frame
     /// shows: the recent emoji, then the first group.
@@ -1122,6 +1344,7 @@ mod emoji_tests {
 // --- GIFs ---------------------------------------------------------------
 
 fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
+    let autoplay = app.settings.autoplay_stickers;
     // Ask for a key when none is set or GIPHY rejects it.
     let bad_key = app.gif_error.as_ref().is_some_and(|error| error.bad_key);
     if app.settings.effective_giphy_key().is_none() || bad_key {
@@ -1262,15 +1485,16 @@ fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                                     extension: extension.clone(),
                                 });
                             }
-                            // Visible tiles play; the animation player pauses
-                            // tiles that are off screen. The still stays
-                            // underneath while a preview decodes or fails.
+                            // Visible tiles play, or only the hovered one with
+                            // autoplay off; the animation player pauses tiles
+                            // that are off screen. The still stays underneath
+                            // while a preview decodes or fails.
                             let playing = gif.animated.as_ref().and_then(|path| {
                                 match crate::animation::frame_with_cache(
                                     ui,
                                     path,
                                     rect,
-                                    true,
+                                    autoplay || response.hovered(),
                                     gif_animations(),
                                 ) {
                                     crate::animation::Frame::Ready(texture) => Some(texture),
@@ -1482,6 +1706,9 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     ui.add_space(2.0);
     let query = app.sticker_search.trim().to_owned();
     let shelf = app.sticker_shelf.clone();
+    if query.is_empty() {
+        app.cached_sticker_search("");
+    }
     if query.is_empty() && shelf == StickerShelf::Add {
         add_page(app, ui, palette);
         return;
@@ -1501,16 +1728,7 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     let mut delete_pack = None;
     let mut share_pack = None;
     if !query.is_empty() {
-        let found = crate::sticker_search::search(
-            &crate::sticker_search::Library {
-                recent: &app.stickers,
-                favorites: &app.stickers_saved,
-                packs: &app.sticker_packs,
-                received: &app.stickers_received,
-                emojis: &app.sticker_emojis,
-            },
-            &query,
-        );
+        let found = app.cached_sticker_search(&query);
         if found.is_empty() {
             shelf_hint(
                 ui,
@@ -1522,7 +1740,7 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                 .id_salt("sticker-results")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    sticker_grid(ui, palette, &found, Shelf::Pack, &grid, &mut choices);
+                    sticker_grid(ui, palette, found, Shelf::Pack, &grid, &mut choices);
                 });
         }
     } else {
@@ -1711,6 +1929,12 @@ fn add_page(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             {
                 app.actions.push(Action::PickStickerPicture);
             }
+            if theme::soft_button(
+                ui, palette, Some(Icon::Video),
+                &gettext(locale, "Make animated sticker from video or GIF…"), false,
+            ).clicked() {
+                app.backend.send(crate::backend::Command::PickAnimatedSticker);
+            }
         });
 }
 
@@ -1852,6 +2076,12 @@ fn remove_pack_id() -> egui::Id {
     egui::Id::unique("remove-pack-button")
 }
 
+/// `response`'s rect as its layer's transform shows it on screen.
+fn on_screen(ctx: &egui::Context, response: &egui::Response) -> Rect {
+    ctx.layer_transform_to_global(response.layer_id)
+        .map_or(response.rect, |transform| transform * response.rect)
+}
+
 /// Where the first tile of the last grid was drawn, so interaction tests and
 /// the demo tour can click it.
 pub fn first_tile_id() -> egui::Id {
@@ -1893,7 +2123,11 @@ fn sticker_grid(
                     ui.ctx()
                         .data_mut(|data| data.insert_temp(first_tile_id(), rect));
                 }
-                paint_tile(ui, palette, path, rect, response.hovered(), animate);
+                // Only under the pointer, whatever the autoplay setting: a
+                // page of stickers all playing outgrows the animation budget,
+                // so tiles evict each other and some never finish loading.
+                let hovered = response.hovered();
+                paint_tile(ui, palette, path, rect, hovered, animate && hovered);
                 fastframe_ui::Menu::new().show_context(&response, |ui| {
                     // Lottie is receive-only; picker send/favorite/pack
                     // actions currently assume raw WebP bytes.
@@ -1939,7 +2173,7 @@ fn sticker_grid(
 }
 
 /// Draws one sticker tile. Only visible animated stickers decode, and they
-/// keep a still first frame until the focused pointer hovers the tile.
+/// keep a still first frame unless `animate` says to play.
 fn paint_tile(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -1957,7 +2191,7 @@ fn paint_tile(
     let shown = rect.shrink(4.0);
     let animated = moves(ui.ctx(), path);
     let played = animated
-        && match crate::animation::frame(ui, path, rect, animate && hovered) {
+        && match crate::animation::frame(ui, path, rect, animate) {
             crate::animation::Frame::Ready(texture) => {
                 let size = texture.resolution_vec2();
                 let scale = (shown.width() / size.x).min(shown.height() / size.y);
@@ -1997,7 +2231,8 @@ pub fn sticker_preview_grid(
         ui.horizontal(|ui| {
             for path in row {
                 let (rect, response) = ui.allocate_exact_size(Vec2::splat(cell), Sense::hover());
-                paint_tile(ui, palette, path, rect, response.hovered(), animate);
+                let hovered = response.hovered();
+                paint_tile(ui, palette, path, rect, hovered, animate && hovered);
             }
         });
     }
@@ -2140,7 +2375,8 @@ mod motion_tests {
         let dir = std::env::temp_dir().join(format!("zapfast-motion-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("creates temporary directory");
         let path = dir.join("animated.webp");
-        std::fs::write(&path, b"RIFF0000WEBPANIM").expect("writes animated header");
+        std::fs::write(&path, b"RIFF\x12\0\0\0WEBPANIM\x06\0\0\0\0\0\0\0\0\0")
+            .expect("writes animated header");
         let mut memo = MotionMemo::default();
         let reads = std::cell::Cell::new(0usize);
         let probe = |path: &Path| {
@@ -2167,7 +2403,8 @@ mod motion_tests {
         let dir = std::env::temp_dir().join(format!("zapfast-motion-ctx-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("creates temporary directory");
         let path = dir.join("animated.webp");
-        std::fs::write(&path, b"RIFF0000WEBPANIM").expect("writes animated header");
+        std::fs::write(&path, b"RIFF\x12\0\0\0WEBPANIM\x06\0\0\0\0\0\0\0\0\0")
+            .expect("writes animated header");
         let ctx = egui::Context::default();
         assert!(moves(&ctx, &path));
         assert!(moves(&ctx, &path), "the picker memo survives frames");
@@ -2179,7 +2416,8 @@ mod motion_tests {
         let dir = std::env::temp_dir().join(format!("zapfast-motion-retry-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("creates temporary directory");
         let path = dir.join("animated.webp");
-        std::fs::write(&path, b"RIFF0000WEBPANIM").expect("writes animated header");
+        std::fs::write(&path, b"RIFF\x12\0\0\0WEBPANIM\x06\0\0\0\0\0\0\0\0\0")
+            .expect("writes animated header");
         let mut memo = MotionMemo::default();
         let reads = std::cell::Cell::new(0usize);
         // The first probe fails the way a sharing violation or a transient read
@@ -2360,6 +2598,7 @@ mod height_tests {
     fn a_short_window_gets_a_shorter_picker() {
         assert_eq!(picker_height(1000.0), HEIGHT);
         assert_eq!(picker_height(250.0), 250.0);
-        assert_eq!(picker_height(40.0), MIN_HEIGHT);
+        assert_eq!(picker_height(40.0), 40.0);
+        assert_eq!(picker_height(-1.0), 0.0);
     }
 }

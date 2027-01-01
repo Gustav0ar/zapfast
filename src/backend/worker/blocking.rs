@@ -187,6 +187,7 @@ impl Worker {
                 chat,
                 paths,
                 documents,
+                hd,
                 view_once,
                 caption,
                 quoting,
@@ -197,6 +198,7 @@ impl Worker {
                 Unsent::Files {
                     paths,
                     documents,
+                    hd,
                     view_once,
                     caption,
                 },
@@ -206,6 +208,7 @@ impl Worker {
                 width,
                 height,
                 rgba,
+                hd,
                 view_once,
                 caption,
                 quoting,
@@ -217,15 +220,25 @@ impl Worker {
                     width,
                     height,
                     rgba,
+                    hd,
                     view_once,
                     caption,
                 },
             ),
             Command::SendVoice {
+                view_once,
                 chat,
                 samples,
                 quoting,
-            } => (chat, quoting, Unsent::Voice(samples)),
+            } => (
+                chat,
+                quoting,
+                if view_once {
+                    Unsent::VoiceOnce(samples)
+                } else {
+                    Unsent::Voice(samples)
+                },
+            ),
             Command::SendSticker { chat, quoting, .. }
             | Command::StickerMade {
                 chat: Some(chat),
@@ -341,7 +354,7 @@ mod tests {
         worker.blocklist.ids = Some([lid.into()].into());
         worker.learn_lid("200000000000001", "15550002222");
         assert!(events.try_iter().any(|event| matches!(event,
-            Event::BlocklistMapped { from, to, chats, state }
+            Event::BlocklistMapped { from, to, chats, state, .. }
                 if from == lid && to == PEER && state.contains(PEER)
                     && chats.iter().any(|chat| chat.id == PEER && chat.locked)
         )));
@@ -426,6 +439,7 @@ mod tests {
         worker
             .handle_command(Command::SendText {
                 chat: PEER.into(),
+                capitalize: true,
                 text: "Fixture draft".into(),
                 quoting: None,
                 mentions: vec![],
@@ -487,6 +501,7 @@ mod tests {
                 from_chat: "15550004444@s.whatsapp.net".into(),
                 messages: vec!["forward-fixture".into()],
                 to_chats: vec![group.into(), PEER.into()],
+                mode: super::super::ForwardMode::Selection,
             })
             .await;
         assert!(worker.forward_queue.is_none());
@@ -556,6 +571,7 @@ mod tests {
             to: PEER.into(),
             chats: vec![],
             state: worker.blocklist.clone(),
+            retention: Default::default(),
         });
         assert!(events.try_iter().next().is_none());
         worker.privacy_ready = true;

@@ -426,66 +426,18 @@ fn tint(hue: f32, saturation: f32, value: f32) -> image::Rgb<u8> {
     ])
 }
 
-/// A synthetic screenshot: lines of black "words" on white, as text reads
-/// from afar.
-fn print_screenshot(width: u32, height: u32) -> Vec<u8> {
-    image::RgbaImage::from_fn(width, height, |x, y| {
-        let (line, row) = (y / 30, y % 30);
-        let word = (x / 9 + line * 7) % 11;
-        let ink = x >= 40 && x < width - 40 && (8..20).contains(&row) && word < 8 && x % 9 > 1;
-        image::Rgba(if ink { [20, 20, 20, 255] } else { [255; 4] })
-    })
-    .into_raw()
-}
-
-/// One mark of each kind on a picture this big, placed by share of its sides.
-fn picture_marks(width: f32, height: f32) -> Vec<crate::model::Mark> {
-    use crate::model::{Ink, Mark, Thickness};
-    let at = |x: f32, y: f32| [x * width, y * height];
-    let line = |thickness: Thickness| thickness.pixels(width as u32, height as u32);
-    let squiggle = (0..=24)
-        .map(|step| {
-            let t = step as f32 / 24.0;
-            at(0.12 + 0.3 * t, 0.7 + 0.06 * (t * 12.0).sin())
-        })
-        .collect();
-    vec![
-        Mark::Pixelate {
-            from: at(0.62, 0.12),
-            to: at(0.9, 0.34),
-        },
-        // A zigzag over itself, so the crossings show the highlighter is one
-        // even wash, as it is written.
-        Mark::Highlighter {
-            points: vec![at(0.1, 0.16), at(0.45, 0.28), at(0.45, 0.16), at(0.1, 0.28)],
-            ink: Ink::Yellow,
-            width: line(Thickness::Thick) * crate::model::HIGHLIGHTER_SPREAD,
-        },
-        Mark::Rectangle {
-            from: at(0.55, 0.45),
-            to: at(0.88, 0.85),
-            ink: Ink::Blue,
-            width: line(Thickness::Medium),
-        },
-        Mark::Arrow {
-            from: at(0.3, 0.45),
-            to: at(0.53, 0.6),
-            ink: Ink::Red,
-            width: line(Thickness::Medium),
-        },
-        Mark::Pen {
-            points: squiggle,
-            ink: Ink::Green,
-            width: line(Thickness::Thick),
-        },
-    ]
-}
-
 fn sample_files(app: &App) -> (std::path::PathBuf, std::path::PathBuf) {
     let dir = app.dirs.media_cache_dir();
     let photo = stock::save_photo(&dir, stock::SPACEWALK);
     let sticker = stock::save(&dir, "demo-sticker.webp", stock::ANIMATED_STICKER);
     (photo, sticker)
+}
+
+fn sample_pdf_path(app: &App) -> std::path::PathBuf {
+    let path = app.dirs.media_cache_dir().join("demo-document.pdf");
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
+    let _ = std::fs::write(&path, crate::pdf::demo_pdf());
+    path
 }
 
 /// Loads the sample account and opens its first chat.
@@ -619,6 +571,15 @@ pub fn populate(app: &mut App) {
                     ..Default::default()
                 },
             });
+            // Rust Berlin is a group in a community whose announcements
+            // Section 8 Berlin carries; the community itself is not a chat
+            // here, so the marks name no community.
+            const COMMUNITY: &str = "120363000000000099@g.us";
+            chat.community = Some(match sample.name {
+                "Rust Berlin" => crate::model::Community::Group(COMMUNITY.to_owned()),
+                "Section 8 Berlin" => crate::model::Community::Announcements(COMMUNITY.to_owned()),
+                _ => crate::model::Community::None,
+            });
             chat.group_description = Some(if sample.name == "Rust Berlin" {
                 "Rust meetups in Berlin 🦀\nShare projects, ask questions, and help each other learn.\nNext meetup: Thursday at 19:00.".to_owned()
             } else {
@@ -730,6 +691,8 @@ pub fn populate(app: &mut App) {
                 Content::text("Listened, agreed on *all three* points."),
             );
             row.quoted = Some(Quoted {
+                announcement_reply: false,
+                announcement_parent: None,
                 labelled: None,
                 chat: None,
                 id: "ada-voice".into(),
@@ -751,6 +714,9 @@ pub fn populate(app: &mut App) {
                 Content::Text {
                     text: "btw I made my own Spotify app from scratch! https://spotifast.rocks/".into(),
                     preview: Some(LinkPreview {
+image_sha256: None,
+                video: false,
+                image: None,
                         url: "https://spotifast.rocks/".into(),
                         title: Some("spotifast.rocks".into()),
                         description: Some("Spotify, native and fast. A lightweight Spotify client written in Rust with egui.".into()),
@@ -969,6 +935,8 @@ pub fn populate(app: &mut App) {
             row.sender = mira.0.to_owned();
             row.sender_name = Some(mira.1.to_owned());
             row.quoted = Some(Quoted {
+                announcement_reply: false,
+                announcement_parent: None,
                 labelled: None,
                 chat: None,
                 id: format!("{group}-3"),
@@ -1280,6 +1248,8 @@ fn quote_sample(app: &mut App) {
             Content::text("See you there!"),
         );
         reply.quoted = Some(Quoted {
+            announcement_reply: false,
+            announcement_parent: None,
             labelled: None,
             chat: None,
             id: "group-reply".into(),
@@ -1299,6 +1269,8 @@ fn media_reply_sample(app: &mut App, only_kind: Option<&str>) {
     let (_, sticker) = sample_files(app);
     let quoted = Quoted {
         labelled: None,
+        announcement_parent: None,
+        announcement_reply: false,
         chat: None,
         id: "reply-original".into(),
         sender: chat.into(),
@@ -1379,7 +1351,7 @@ fn media_reply_sample(app: &mut App, only_kind: Option<&str>) {
             status: last.status,
         });
     }
-    app.conversations.get_mut(chat).unwrap().messages = rows;
+    app.conversations.get_mut(chat).unwrap().messages = rows.into();
     app.open_chat = Some(chat.into());
     app.typing.clear();
     app.scroll_to_bottom = true;
@@ -1460,10 +1432,12 @@ fn quoted_media_sample(app: &mut App, answering: &str) {
             sender_name: original.sender_name.clone(),
             summary: original.summary(),
             mentions: Vec::new(),
+            announcement_reply: false,
+            announcement_parent: None,
         });
         rows.extend([original, reply]);
     }
-    app.conversations.get_mut(chat).unwrap().messages = rows;
+    app.conversations.get_mut(chat).unwrap().messages = rows.into();
     app.open_chat = Some(chat.into());
     app.reply_to = Some(answering.into());
     app.typing.clear();
@@ -1603,6 +1577,8 @@ fn meta_ai_sample(app: &mut App) {
         ),
     );
     reply.quoted = Some(Quoted {
+        announcement_reply: false,
+        announcement_parent: None,
         labelled: None,
         chat: None,
         id: "meta-ai-question".into(),
@@ -1624,7 +1600,7 @@ fn meta_ai_sample(app: &mut App) {
         status: reply.status,
     });
     app.chats.insert(0, chat);
-    app.conversations.entry(id.into()).or_default().messages = vec![question, reply];
+    app.conversations.entry(id.into()).or_default().messages = vec![question, reply].into();
     app.open_chat = Some(id.into());
 }
 
@@ -1715,6 +1691,8 @@ fn interactive_sample(app: &mut App, with_image: bool) {
         },
     );
     reply.quoted = Some(Quoted {
+        announcement_reply: false,
+        announcement_parent: None,
         labelled: None,
         chat: None,
         id: "interactive-card".into(),
@@ -1757,7 +1735,7 @@ fn interactive_sample(app: &mut App, with_image: bool) {
             status: last.status,
         });
     }
-    app.conversations.get_mut(id).unwrap().messages = messages;
+    app.conversations.get_mut(id).unwrap().messages = messages.into();
     app.open_chat = Some(id.into());
     app.typing.clear();
     app.scroll_to_bottom = true;
@@ -1832,6 +1810,110 @@ fn short_chat_sample(app: &mut App) {
     conversation.messages.drain(..keep);
     conversation.complete = true;
     app.open_chat = Some(id.into());
+    app.typing.clear();
+    app.scroll_to_bottom = true;
+}
+
+/// Keeps the sidebar in sync with a synthetic replacement conversation.
+fn refresh_sample_last(app: &mut App, id: &str) {
+    let last = app
+        .conversations
+        .get(id)
+        .and_then(|conversation| conversation.messages.last())
+        .map(|last| {
+            (
+                last.timestamp,
+                crate::model::LastMessage {
+                    labelled: last.content.labelled(),
+                    missed_call: last.content.is_missed_call(),
+                    from_me: last.from_me,
+                    sender: last.sender.clone(),
+                    sender_name: last.sender_name.clone(),
+                    summary: last.summary(),
+                    full: last.content.full_summary(),
+                    status: last.status,
+                },
+            )
+        });
+    if let Some((timestamp, last)) = last
+        && let Some(chat) = app.chats.iter_mut().find(|chat| chat.id == id)
+    {
+        chat.last_activity = timestamp;
+        chat.last = Some(last);
+    }
+}
+
+/// Offline examples of a reel poster, a full thumbnail without an inline
+/// JPEG, a landscape article, and a square post. Pictures are bundled stock.
+fn social_previews_sample(app: &mut App, only: Option<usize>) {
+    let chat = SAMPLES[0].id;
+    let examples = [
+        (
+            "https://www.instagram.com/reel/demo/",
+            "A rocket launch on Instagram",
+            "Watch the launch from beside the pad.",
+            stock::LAUNCH,
+            true,
+        ),
+        (
+            "https://www.facebook.com/share/r/demo/",
+            "A spacewalk | Reel",
+            "A view from outside the station.",
+            stock::SPACEWALK,
+            false,
+        ),
+        (
+            "https://example.com/launch",
+            "A launch over the water",
+            "The launch leaves a bright trail across the evening sky. A landscape article keeps the whole picture.",
+            stock::DUSK,
+            true,
+        ),
+        (
+            "https://www.instagram.com/p/demo/?src=synthetic",
+            "Spotifast on Instagram: A native player for your desktop 🎧",
+            "",
+            stock::SPOTIFAST,
+            true,
+        ),
+    ];
+    let messages = examples
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| only.is_none_or(|only| *i == only))
+        .map(|(i, (url, title, description, photo, inline))| {
+            let mut row = message(
+                chat,
+                &format!("social-preview-{i}"),
+                i == 2,
+                crate::util::now() - 300 + i as i64 * 60,
+                Content::Text {
+                    text: url.into(),
+                    preview: Some(LinkPreview {
+                        image_sha256: None,
+                        url: url.into(),
+                        title: Some(title.into()),
+                        description: Some(description.into()),
+                        video: i < 2,
+                        image: Some(Box::new(Media {
+                            mime: "image/jpeg".into(),
+                            size: photo.bytes.len() as u64,
+                            width: Some(photo.width),
+                            height: Some(photo.height),
+                            album: None,
+                            path: Some(stock::save_photo(&app.dirs.media_cache_dir(), photo)),
+                            state: Default::default(),
+                        })),
+                    }),
+                },
+            );
+            row.thumbnail = inline.then(|| stock::thumbnail(photo));
+            row
+        })
+        .collect();
+    app.conversations.get_mut(chat).unwrap().messages = messages;
+    refresh_sample_last(app, chat);
+    app.open_chat = Some(chat.into());
     app.typing.clear();
     app.scroll_to_bottom = true;
 }
@@ -2119,8 +2201,8 @@ fn message_info_sample(app: &mut App, recorded: bool) {
 }
 
 /// The Updates page's sample: our own post, a person with one post seen
-/// and one new, a new picture, a picture that could not be downloaded, a
-/// new video, and a person whose only post was seen.
+/// and one new, a muted poster's new picture, a picture that could not be
+/// downloaded, a new video, and a person with three viewed posts.
 fn statuses_sample(app: &mut App) {
     use crate::model::StatusUpdate;
     use crate::ui::updates::BACKGROUNDS;
@@ -2216,8 +2298,23 @@ fn statuses_sample(app: &mut App) {
         ),
         failed,
         status("status-yael", 7, 40, video, false),
+        status(
+            "status-margaret-1",
+            5,
+            620,
+            Content::text("At the launch pad"),
+            true,
+        ),
+        status(
+            "status-margaret-2",
+            5,
+            610,
+            Content::text("Counting down"),
+            true,
+        ),
         status("status-margaret", 5, 600, Content::text("Launch day"), true),
     ];
+    app.muted_posters.insert(SAMPLES[2].id.to_owned());
     app.statuses_loaded = true;
 }
 
@@ -2322,7 +2419,7 @@ fn photos_sample(app: &mut App) {
             "photos-forwarded-in" | "photos-forwarded-out" | "photos-in"
         );
     }
-    app.conversations.entry(id.into()).or_default().messages = rows;
+    app.conversations.entry(id.into()).or_default().messages = rows.into();
     app.open_chat = Some(id.into());
     app.scroll_to_bottom = true;
 }
@@ -2392,6 +2489,8 @@ fn bubbles_sample(app: &mut App) {
         message(id, "bubbles-out-4", true, 0, text("Then coffee is on me")),
     ];
     rows[4].quoted = Some(crate::model::Quoted {
+        announcement_reply: false,
+        announcement_parent: None,
         labelled: None,
         id: "bubbles-in-2".into(),
         sender: id.into(),
@@ -2404,7 +2503,7 @@ fn bubbles_sample(app: &mut App) {
         row.timestamp = now - 1200 + index as i64 * 60;
     }
     let conversation = app.conversations.entry(id.into()).or_default();
-    conversation.messages = rows;
+    conversation.messages = rows.into();
     conversation.complete = true;
     app.open_chat = Some(id.into());
     app.typing.clear();
@@ -2436,7 +2535,8 @@ fn motion_sample(app: &mut App, playing: bool) {
         false,
         crate::util::now() - 60,
         photo,
-    )];
+    )]
+    .into();
     app.open_chat = Some(id.into());
     app.motion_playing = playing.then(|| (id.into(), "demo-motion".into()));
 }
@@ -2482,7 +2582,7 @@ fn video_sample(app: &mut App, play: Option<&str>) {
         row.thumbnail = Some(stock::thumbnail(stock::LAUNCH));
         row.timestamp = now - 300 + index as i64 * 100;
     }
-    app.conversations.entry(id.into()).or_default().messages = rows;
+    app.conversations.entry(id.into()).or_default().messages = rows.into();
     app.open_chat = Some(id.into());
     // Screenshots stay quiet.
     app.video.silence();
@@ -2492,6 +2592,46 @@ fn video_sample(app: &mut App, play: Option<&str>) {
             path: if message == "demo-note" { round } else { path },
         });
     }
+}
+
+/// A forwarded portrait video with a TikTok caption and no inline JPEG.
+/// The ready state demonstrates recovery from the downloaded video.
+fn forwarded_video_sample(app: &mut App, downloaded: bool) {
+    let chat = SAMPLES[0].id;
+    let mut media = media(
+        "video/mp4",
+        stock::PORTRAIT_VIDEO.len() as u64,
+        Some(360),
+        Some(640),
+    );
+    if downloaded {
+        media.path = Some(stock::save(
+            &app.dirs.media_cache_dir(),
+            "demo-portrait.mp4",
+            stock::PORTRAIT_VIDEO,
+        ));
+    }
+    let mut row = message(
+        chat,
+        "tiktok-video",
+        false,
+        crate::util::now() - 120,
+        Content::Video {
+            caption: Some("https://vt.tiktok.com/demo/".into()),
+            media,
+            seconds: Some(stock::CLIP_SECONDS),
+            gif: false,
+            note: false,
+        },
+    );
+    row.forwarded = true;
+    app.conversations.get_mut(chat).unwrap().messages = vec![row].into();
+    refresh_sample_last(app, chat);
+    app.open_chat = Some(chat.into());
+    app.account_mut().settings.auto_download = false;
+    app.typing.clear();
+    app.scroll_to_bottom = true;
+    app.video.silence();
 }
 
 /// Replaces the first chat with a synthetic four-picture WhatsApp album.
@@ -2522,8 +2662,8 @@ fn media_album_sample(app: &mut App, grouped: bool) {
             row.thumbnail = Some(sample_thumbnail(index as u32 + 10));
             row
         })
-        .collect();
-    app.conversations.entry(chat.into()).or_default().messages = rows;
+        .collect::<Vec<_>>();
+    app.conversations.entry(chat.into()).or_default().messages = rows.into();
     app.open_chat = Some(chat.into());
     app.scroll_to_bottom = true;
 }
@@ -2552,7 +2692,7 @@ fn saved_album_sample(app: &mut App, count: usize) {
             rows.push(row);
         }
     }
-    app.conversations.entry(chat.into()).or_default().messages = rows;
+    app.conversations.entry(chat.into()).or_default().messages = rows.into();
     app.open_chat = Some(chat.into());
     app.typing.clear();
     app.scroll_to_bottom = true;
@@ -2628,7 +2768,7 @@ fn info_sample(app: &mut App, chat: &str, view: InfoView) {
     let rows = app
         .conversations
         .get(chat)
-        .map(|conversation| conversation.messages.clone())
+        .map(|conversation| conversation.messages.to_vec())
         .unwrap_or_default();
     app.info = Some(InfoPanel {
         chat: chat.to_owned(),
@@ -2696,6 +2836,143 @@ fn large_group_sample(app: &mut App, group: &str) {
     );
 }
 
+fn member_tags_sample(app: &mut App) {
+    for chat in &mut app.chats {
+        let tag = match chat.name.as_str() {
+            "Rust Berlin" => "Treasurer",
+            "Family" => "Goalkeeper",
+            _ => continue,
+        };
+        if let Some(settings) = &mut chat.group_settings {
+            settings.member_tags = Some([(JONAS.to_owned(), tag.into())].into());
+            settings.member_tags_enabled = Some(true);
+        }
+    }
+}
+
+fn group_chat_tags_sample(app: &mut App, tagged: bool) {
+    let group = SAMPLES[1].id;
+    if tagged {
+        member_tags_sample(app);
+    }
+    let mira = app.chat(group).unwrap().participants[1].clone();
+    let now = crate::util::now();
+    let conversation = app.conversations.get_mut(group).unwrap();
+    conversation.messages = [
+        ("tag-first", JONAS, "I booked the hall for Friday."),
+        ("tag-continuation", JONAS, "We can set up from six."),
+        ("tag-untagged", mira.as_str(), "I'll bring the projector."),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (id, sender, text))| {
+        let mut row = message(
+            group,
+            id,
+            false,
+            now - 180 + index as i64 * 60,
+            Content::text(text),
+        );
+        row.sender = sender.to_owned();
+        row
+    })
+    .collect();
+    conversation.complete = true;
+    app.open_chat = Some(group.to_owned());
+    app.typing.clear();
+    app.unread_divider = None;
+    app.scroll_to_bottom = true;
+}
+
+fn group_sender_usernames_sample(app: &mut App) {
+    use crate::model::GroupMemberIdentity;
+    let group = SAMPLES[1].id;
+    const HANDLE_ONLY: &str = "900@lid";
+    const NUMBER_ONLY: &str = "12025550140@s.whatsapp.net";
+    group_chat_tags_sample(app, true);
+    app.contacts.remove(JONAS);
+    // This sample exercises group identity. The separate direct chat with
+    // Jonas still uses the normal direct-chat naming rules.
+    app.chats.retain(|chat| chat.id != JONAS);
+    let chat = app.chat_mut(group).unwrap();
+    let mira = chat.participants[1].clone();
+    let settings = chat.group_settings.as_mut().unwrap();
+    settings.member_identities = Some(
+        [
+            (
+                JONAS.into(),
+                GroupMemberIdentity {
+                    username: Some("@jonas.berlin".into()),
+                    phone_visible: true,
+                },
+            ),
+            (
+                HANDLE_ONLY.into(),
+                GroupMemberIdentity {
+                    username: Some("@quinn".into()),
+                    phone_visible: false,
+                },
+            ),
+            (
+                NUMBER_ONLY.into(),
+                GroupMemberIdentity {
+                    username: None,
+                    phone_visible: true,
+                },
+            ),
+            (
+                mira,
+                GroupMemberIdentity {
+                    username: Some("@mira.private".into()),
+                    phone_visible: true,
+                },
+            ),
+        ]
+        .into(),
+    );
+    let conversation = app.conversations.get_mut(group).unwrap();
+    let first = &mut conversation.messages[0];
+    first.sender_name = Some("Jonas".into());
+    let quote = Quoted {
+        chat: None,
+        id: first.id.clone(),
+        sender: first.sender.clone(),
+        sender_name: first.sender_name.clone(),
+        summary: first.summary(),
+        labelled: Some(false),
+        announcement_parent: None,
+        announcement_reply: false,
+        mentions: Vec::new(),
+    };
+    let now = crate::util::now();
+    let mut reply = message(
+        group,
+        "username-reply",
+        true,
+        now - 45,
+        Content::text("I'll be there."),
+    );
+    reply.quoted = Some(quote);
+    conversation.messages.push(reply);
+    for (index, (sender, text)) in [
+        (HANDLE_ONLY, "I'll bring the spare cable."),
+        (NUMBER_ONLY, "Doors open at six."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row = message(
+            group,
+            &format!("username-{index}"),
+            false,
+            now - 30 + index as i64 * 15,
+            Content::text(text),
+        );
+        row.sender = sender.into();
+        conversation.messages.push(row);
+    }
+}
+
 /// Three local labels worn by some of the sample chats.
 fn labels_sample(app: &mut App) {
     let label = |id: &str, name: &str, color_hex: &str, created_at| crate::model::Label {
@@ -2703,6 +2980,7 @@ fn labels_sample(app: &mut App) {
         name: name.to_owned(),
         color_hex: color_hex.to_owned(),
         created_at,
+        synced: false,
     };
     app.labels = vec![
         label("label-work", "Work", "#3b82f6", 1),
@@ -2825,6 +3103,73 @@ fn organized_communities_sample(app: &mut App) {
     settings.collapsed_communities = vec![collapsed];
 }
 
+fn announcement_sample(app: &mut App) {
+    communities_sample(app);
+    let chat = SAMPLES[6].id;
+    let now = crate::util::now();
+    let photo = stock::VENUE;
+    let dir = app.dirs.media_cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let mut picture = media(
+        "image/jpeg",
+        photo.bytes.len() as u64,
+        Some(photo.width),
+        Some(photo.height),
+    );
+    picture.path = Some(stock::save_photo(&dir, photo));
+
+    let caption = "*Saturday's Rust meetup*\n\nDoors open at 14:00. Bring a project you'd like to share. We'll have tables for demos and space to pair up.";
+    let mut post = message(
+        chat,
+        "meetup",
+        false,
+        now - 300,
+        Content::Image {
+            caption: Some(caption.into()),
+            media: picture,
+            motion: None,
+        },
+    );
+    post.sender = SAMPLES[0].id.into();
+    let replies = [
+        (
+            2,
+            "projector",
+            "I'll bring the projector and an HDMI adapter.",
+        ),
+        (
+            3,
+            "demo",
+            "I'm bringing the little weather station to demo.",
+        ),
+    ];
+    let mut messages = vec![post];
+    for (sample, id, text) in replies {
+        let post = &messages[0];
+        let mut reply = message(chat, id, false, now - 120, Content::text(text));
+        reply.sender = SAMPLES[sample].id.into();
+        reply.quoted = Some(Quoted {
+            announcement_reply: true,
+            announcement_parent: None,
+            chat: None,
+            id: post.id.clone(),
+            sender: post.sender.clone(),
+            sender_name: None,
+            summary: post.summary(),
+            labelled: Some(true),
+            mentions: Vec::new(),
+        });
+        messages.push(reply);
+    }
+    app.conversations.entry(chat.into()).or_default().messages = messages.into();
+    if let Some(row) = app.chats.iter_mut().find(|row| row.id == chat) {
+        row.name = "Announcements".into();
+        row.unread = 0;
+    }
+    app.page = Page::Chats;
+    app.open_chat = Some(chat.into());
+}
+
 /// A synthetic dusk gradient as the wallpaper image, shown at once. The file
 /// is never written: the sample hands the decoded image over directly.
 /// Sets the demo password ("demo-password") and locks.
@@ -2884,8 +3229,24 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
     };
     for part in page.split(',').map(str::trim) {
         match part {
+            "social-previews" => social_previews_sample(app, None),
+            "instagram-preview" => social_previews_sample(app, Some(0)),
+            "instagram-post-preview" => social_previews_sample(app, Some(3)),
+            "facebook-preview" => social_previews_sample(app, Some(1)),
+            "article-preview" => social_previews_sample(app, Some(2)),
+            "article-preview-failed" => {
+                social_previews_sample(app, Some(2));
+                let chat = app.conversations.get_mut(SAMPLES[0].id).unwrap();
+                let picture = chat.messages[0].content.media_mut().unwrap();
+                picture.path = None;
+                picture.state = crate::model::MediaState::Failed("Expired".into());
+            }
             "history-date" => history_date_sample(app),
             "chat" | "" => {}
+            "group-chat-tags" | "group-chat-tags-before" => {
+                group_chat_tags_sample(app, part == "group-chat-tags");
+            }
+            "group-sender-usernames" => group_sender_usernames_sample(app),
             "blocked" | "blocked-contacts" | "block-confirm" => {
                 app.blocklist.ids = Some(if part == "block-confirm" {
                     Default::default()
@@ -2916,6 +3277,13 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             }
             "phone-menu" => phone_menu_sample(app),
             "short-chat" => short_chat_sample(app),
+            "history-recovery" => {
+                if let Some(chat) = app.open_chat.clone() {
+                    let conversation = app.conversations.entry(chat).or_default();
+                    conversation.recovering_history = true;
+                    conversation.recovered_pages = 3;
+                }
+            }
             "chat-menu" => app.open_chat_menu = Some(app.chats[0].id.clone()),
             "archive-failed" => {
                 let (backend, events) = crate::backend::Backend::detached();
@@ -2964,6 +3332,24 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "poll-voted" => poll_sample(app, true, false),
             "poll-results" => poll_sample(app, true, true),
             "photos" => photos_sample(app),
+            "forwarded-group" => {
+                photos_sample(app);
+                let mut photo = app.conversations[SAMPLES[0].id].messages[1].clone();
+                photo.chat = FAMILY.into();
+                photo.sender = JONAS.into();
+                let first = Message {
+                    id: "forwarded-before".into(),
+                    content: Content::text("Passing this along."),
+                    forwarded: false,
+                    timestamp: photo.timestamp - 60,
+                    ..photo.clone()
+                };
+                app.conversations.entry(FAMILY.into()).or_default().messages =
+                    vec![first, photo].into();
+                app.open_chat = Some(FAMILY.into());
+                app.typing.clear();
+                app.scroll_to_bottom = true;
+            }
             "bubbles" => bubbles_sample(app),
             "drafts" => {
                 // Unsent text in two chats besides the open one, whose
@@ -2995,6 +3381,26 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     path: app.dirs.media_cache_dir().join("demo-video.mp4"),
                 });
             }
+            "tiktok-video" => forwarded_video_sample(app, false),
+            "tiktok-video-ready" => forwarded_video_sample(app, true),
+            "video-preview" | "video-preview-edited" => {
+                forwarded_video_sample(app, true);
+                let row = &mut app.conversations.get_mut(SAMPLES[0].id).unwrap().messages[0];
+                row.edited = part == "video-preview-edited";
+                if let Content::Video { caption, .. } = &mut row.content {
+                    *caption = None;
+                }
+                row.thumbnail = crate::animation::poster(stock::PORTRAIT_VIDEO)
+                    .and_then(|poster| poster.picture)
+                    .map(|picture| {
+                        let mut bytes = Vec::new();
+                        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 45)
+                            .encode_image(&image::imageops::thumbnail(&picture, 48, 48))
+                            .expect("the bundled video has a JPEG poster");
+                        bytes
+                    });
+                refresh_sample_last(app, SAMPLES[0].id);
+            }
             "video" => video_sample(app, None),
             "video-playing" => video_sample(app, Some("demo-video")),
             "video-expanded" => {
@@ -3004,13 +3410,52 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     path: app.dirs.media_cache_dir().join("demo-video.mp4"),
                 });
             }
+            "pdf-preview" => {
+                app.demo_pdf_selection = None;
+                let mut preview = crate::pdf_preview::PreviewState::new(
+                    sample_pdf_path(app),
+                    app.open_chat
+                        .clone()
+                        .unwrap_or_else(|| SAMPLES[0].id.into()),
+                );
+                // Leave the next sheet visible in the synthetic preview capture.
+                preview.zoom_by(0.75);
+                app.pdf_preview = Some(preview);
+            }
+            "pdf-find" => {
+                if let Some(preview) = app.pdf_preview.as_mut() {
+                    preview.set_text(crate::pdf::demo_text());
+                    preview.set_query("find".into());
+                    preview.step_match(1);
+                }
+            }
+            "pdf-selection" => {
+                if app.pdf_preview.is_some() {
+                    let text = crate::pdf::demo_text();
+                    // The worker indexes this same document. Seed the document
+                    // points now, but select only after its final text batch,
+                    // so a replaced glyph cannot clear the demo selection.
+                    app.demo_pdf_selection =
+                        Some((text[0][0].rect.center(), text[0][6].rect.center()));
+                }
+            }
             "media-album" => media_album_sample(app, true),
+            "album-forward" => {
+                media_album_sample(app, true);
+                app.dialog = Some(Dialog::Forward {
+                    chat: SAMPLES[0].id.to_owned(),
+                    messages: (0..4).map(|index| format!("album-{index}")).collect(),
+                });
+                app.forward_limit = crate::model::FORWARD_LIMIT;
+            }
             "media-album-replies" => {
                 app.settings.theme = ThemeChoice::Dark;
                 media_album_sample(app, true);
                 let messages = &mut app.conversations.get_mut(SAMPLES[0].id).unwrap().messages;
                 for message in messages {
                     message.quoted = Some(crate::model::Quoted {
+                        announcement_reply: false,
+                        announcement_parent: None,
                         labelled: Some(false),
                         id: "synthetic-quoted-message".into(),
                         sender: SAMPLES[0].id.into(),
@@ -3036,6 +3481,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 let messages = &mut app.conversations.get_mut(SAMPLES[0].id).unwrap().messages;
                 messages[3].content.media_at_mut(None).unwrap().path = Some(saved);
                 messages[2].quoted = Some(crate::model::Quoted {
+                    announcement_reply: false,
+                    announcement_parent: None,
                     labelled: None,
                     id: "synthetic-quoted-message".into(),
                     sender: SAMPLES[0].id.into(),
@@ -3114,26 +3561,33 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                         full_name: Some(known.name.to_owned()),
                         ..Default::default()
                     });
-                app.conversations
-                    .entry(chat.into())
-                    .or_default()
-                    .messages
-                    .extend([
-                        message(
-                            chat,
-                            "shared-contact",
-                            false,
-                            now,
-                            card("Jordan Rivera", "15550002222"),
-                        ),
-                        message(
-                            chat,
-                            "shared-contact-sent",
-                            true,
-                            now,
-                            card(known.name, account),
-                        ),
-                    ]);
+                let conversation = app.conversations.entry(chat.into()).or_default();
+                conversation.messages.extend([
+                    message(
+                        chat,
+                        "shared-contact",
+                        false,
+                        now,
+                        card("Jordan Rivera", "15550002222"),
+                    ),
+                    message(
+                        chat,
+                        "shared-contact-sent",
+                        true,
+                        now,
+                        card(known.name, account),
+                    ),
+                    message(
+                        chat,
+                        "shared-contacts",
+                        false,
+                        now,
+                        Content::Contact {
+                            display_name: "Jordan Rivera".into(),
+                            vcard: "BEGIN:VCARD\nVERSION:3.0\nFN:Jordan Rivera\nTEL;TYPE=CELL;waid=15550002222:+1 555-000-2222\nEND:VCARD\nBEGIN:VCARD\nVERSION:3.0\nFN:Sam Lee\nTEL;TYPE=CELL;waid=15550003333:+1 555-000-3333\nEND:VCARD\nBEGIN:VCARD\nVERSION:3.0\nFN:Pat Kim\nTEL;TYPE=CELL;waid=15550004444:+1 555-000-4444\nEND:VCARD".into(),
+                        },
+                    ),
+                ]);
                 app.open_chat = Some(chat.into());
             }
             "note-playing" => video_sample(app, Some("demo-note")),
@@ -3152,7 +3606,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     false,
                     crate::util::now(),
                     Content::text("A synthetic announcement from a read-only channel."),
-                )];
+                )]
+                .into();
                 app.open_chat = Some(id.into());
             }
             "meta-ai" => meta_ai_sample(app),
@@ -3420,6 +3875,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     let mut reply =
                         message(chat, id, own, now - 60, Content::text("Reply preview test"));
                     reply.quoted = Some(Quoted {
+                        announcement_reply: false,
+                        announcement_parent: None,
                         labelled: None,
                         chat: None,
                         id: "arabic-original".into(),
@@ -3430,7 +3887,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     });
                     messages.push(reply);
                 }
-                app.conversations.get_mut(chat).unwrap().messages = messages;
+                app.conversations.get_mut(chat).unwrap().messages = messages.into();
                 app.open_chat = Some(chat.into());
                 app.reply_to = Some("arabic-original".into());
                 app.typing.clear();
@@ -3458,6 +3915,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                         let mut reply =
                             message(id, "rtl-reply", true, now, Content::text("שלום עולם"));
                         reply.quoted = Some(Quoted {
+                            announcement_reply: false,
+                            announcement_parent: None,
                             labelled: None,
                             chat: None,
                             id: "rtl-hebrew".into(),
@@ -3476,6 +3935,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                         let text = Content::text("עולה 3.14 ש״ח");
                         let mut reply = message(id, "rtl-digits-reply", false, now, text);
                         reply.quoted = Some(Quoted {
+                            announcement_reply: false,
+                            announcement_parent: None,
                             labelled: None,
                             chat: None,
                             id: "rtl-digits".into(),
@@ -3494,7 +3955,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                         last.full = "٤٥".into();
                     }
                 }
-                app.conversations.get_mut(id).expect("demo group").messages = messages;
+                app.conversations.get_mut(id).expect("demo group").messages = messages.into();
                 app.composer = "١٢:٣٠".into();
                 app.open_chat = Some(id.into());
                 app.typing.clear();
@@ -3545,7 +4006,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.conversations.insert(
                     ME.into(),
                     Conversation {
-                        messages,
+                        messages: messages.into(),
                         complete: true,
                         requested: true,
                         phone_exhausted: true,
@@ -3699,6 +4160,28 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             // A group's video call: three members' cameras on, Tom's off, and
             // ours in the corner.
             "call-group-video" => group_call_sample(app, false, true),
+            // We share our screen: the button is lit and the plate says so.
+            "call-sharing" => {
+                call_sample(app, false, true);
+                if let Some(call) = app.call.as_mut() {
+                    call.camera_on = false;
+                    call.sharing_screen = true;
+                }
+                // The corner shows the screen going out, landscape and unmirrored.
+                app.call_local_frame = Some(std::sync::Arc::new(stock_frame(stock::VENUE, 320)));
+            }
+            // One member shares their screen: their tile shows all of it.
+            "call-group-screen" => {
+                group_call_sample(app, false, true);
+                if let Some(person) = app
+                    .call
+                    .as_mut()
+                    .and_then(|call| call.group.as_mut())
+                    .and_then(|group| group.participants.get_mut(1))
+                {
+                    person.screen = true;
+                }
+            }
             // A call we started in the group: nobody has joined yet, so
             // everyone on it reads Invited while it rings.
             "call-group-calling" => {
@@ -3830,15 +4313,29 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             // The Updates page: the list of posters, the viewer on a text
             // post, a picture, a picture that failed to download and a video,
             // and the composer for a new status.
-            "updates" | "updates-viewer" | "updates-picture" | "updates-retry"
-            | "updates-video" | "updates-composer" | "updates-rtl" => {
+            "updates" | "updates-muted" | "updates-viewer" | "updates-picture"
+            | "updates-retry" | "updates-privacy" | "updates-video" | "updates-composer"
+            | "updates-rtl" => {
                 statuses_sample(app);
                 match part {
+                    "updates-muted" => app.show_muted_statuses = true,
                     "updates-viewer" => {
                         app.status_viewer = Some(SAMPLES[0].id.to_owned());
                         app.status_index = 1;
+                        // The post shown is liked, so the heart's filled
+                        // state is part of the sample.
+                        let shown = crate::ui::updates::grouped(&app.statuses)
+                            .into_iter()
+                            .find(|group| group.sender == SAMPLES[0].id)
+                            .and_then(|group| group.statuses.get(1).cloned());
+                        if let Some(shown) = shown {
+                            app.status_liked.insert(shown.id);
+                        }
                     }
-                    "updates-picture" => app.status_viewer = Some(SAMPLES[2].id.to_owned()),
+                    "updates-picture" => {
+                        app.show_muted_statuses = true;
+                        app.status_viewer = Some(SAMPLES[2].id.to_owned());
+                    }
                     "updates-retry" => app.status_viewer = Some(SAMPLES[3].id.to_owned()),
                     "updates-rtl" => rtl_statuses_sample(app),
                     "updates-video" => {
@@ -3851,10 +4348,62 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                         app.status_text = "Off to the launch, back on Monday 🚀".into();
                         app.status_background = crate::ui::updates::BACKGROUNDS[1];
                     }
+                    "updates-privacy" => {
+                        // The people in the sample are saved contacts, whom
+                        // a status can go to.
+                        for sample in SAMPLES {
+                            if crate::model::phone_of(sample.id).is_some() {
+                                app.contacts.insert(
+                                    sample.id.to_owned(),
+                                    Contact {
+                                        id: sample.id.to_owned(),
+                                        full_name: Some(sample.name.to_owned()),
+                                        first_name: None,
+                                        push_name: None,
+                                        saved: true,
+                                    },
+                                );
+                            }
+                        }
+                        app.status_composing = true;
+                        app.status_privacy_open = true;
+                        let audience = crate::model::StatusAudience {
+                            mode: Some(crate::model::StatusAudienceMode::Except),
+                            people: SAMPLES
+                                .iter()
+                                .filter(|sample| sample.name == "Grace Hopper")
+                                .map(|sample| sample.id.to_owned())
+                                .collect(),
+                        };
+                        app.status_audience = Some(Some(audience.clone()));
+                        app.status_audience_draft = Some(audience);
+                    }
                     _ => {}
                 }
             }
+            "floating-video" => {
+                call_sample(app, false, true);
+                app.call_pip = true;
+                app.call_surface_hidden = true;
+            }
+            "channel-publish" => {
+                let id = "42@newsletter";
+                let mut channel = Chat::new(id.into(), "Market updates".into());
+                channel.admin = true;
+                app.chats.push(channel);
+                app.open_chat = Some(id.into());
+                app.composer = "Saturday opening hours are 9:00 to 18:00.".into();
+            }
             "call-video" => call_sample(app, false, true),
+            // The peer shares their screen: a landscape picture shown whole, with the plate
+            // saying so.
+            "call-screen" => {
+                call_sample(app, false, true);
+                if let Some(call) = app.call.as_mut() {
+                    call.peer_screen = true;
+                }
+                app.call_remote_frame = Some(std::sync::Arc::new(stock_frame(stock::VENUE, 720)));
+            }
             "call-video-incoming" => call_sample(app, true, true),
             "call-video-off" => {
                 call_sample(app, false, true);
@@ -3912,15 +4461,16 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.settings.custom_theme_cache = Some(theme);
                 app.page = Page::Settings;
             }
-            "update" | "update-downloading" | "update-ready" | "update-failed"
-            | "update-managed" => {
+            "update" | "update-banner" | "update-downloading" | "update-ready"
+            | "update-failed" | "update-managed" => {
                 use crate::updates::{DownloadState, Installation, Kind, Prepared};
                 app.update = Some(crate::updates::Release {
                     version: "99.0.0".to_owned(),
                     url: "https://github.com/crmne/zapfast/releases/latest".to_owned(),
                     published_at: None,
                 });
-                app.show_update = true;
+                // The banner, not the dialog: the notice under the header.
+                app.show_update = part != "update-banner";
                 let installation = Installation {
                     executable: "/demo/zapfast".into(),
                     kind: Kind::Portable,
@@ -3951,6 +4501,21 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.scroll_to_bottom = true;
                 app.typing.clear();
             }
+            "calendar" => {
+                if let Some(chat) = app.open_chat.clone()
+                    && let Some(rows) = app.conversations.get_mut(&chat)
+                    && let Some(row) = rows.messages.last_mut()
+                {
+                    row.content = Content::Calendar(Box::new(crate::model::ChatEvent {
+                        name: "Saturday lunch".into(),
+                        description: "Meet beside the courtyard.".into(),
+                        location: "Central Market".into(),
+                        start: Some(1797075000),
+                        creator: row.sender.clone(),
+                        ..Default::default()
+                    }));
+                }
+            }
             "poll-create" => {
                 app.dialog = app.open_chat.clone().map(Dialog::CreatePoll);
                 app.poll_draft = crate::model::PollDraft {
@@ -3969,13 +4534,20 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     conversation.messages.truncate(2);
                     conversation.phone_exhausted = false;
                     conversation.fetching_phone = part == "history-loading";
+                    conversation.phone_explicit = conversation.fetching_phone;
                 }
             }
             "location" => {
                 app.dialog = app.open_chat.clone().map(Dialog::SendLocation);
                 app.location_draft = "-23.5505, -46.6333".into();
             }
-            "send-contact" => {
+            "send-contact" | "send-contacts" => {
+                if part == "send-contacts" {
+                    app.selected_contacts = vec![
+                        "12025550137@s.whatsapp.net".into(),
+                        "491701111111@s.whatsapp.net".into(),
+                    ];
+                }
                 app.dialog = app.open_chat.clone().map(Dialog::SendContact);
             }
             // The question asked once a contact is picked.
@@ -3988,6 +4560,30 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     .push(crate::model::Action::PickContact(SAMPLES[2].id.to_owned()));
             }
             "shortcuts" => app.dialog = Some(Dialog::Shortcuts),
+            "quick-switcher" => {
+                // Seed realistic MRU history and a fuzzy query showing
+                // highlighted matches, unread/muted/pinned badges, and the
+                // archived pill (while keeping locked chats hidden).
+                app.account_mut().mru_chats = vec![
+                    SAMPLES[0].id.into(),
+                    SAMPLES[1].id.into(),
+                    SAMPLES[2].id.into(),
+                ];
+                app.quick_switcher.open();
+                app.refresh_quick_switcher();
+                app.quick_switcher.set_query("el".into());
+                app.quick_switcher.focus_input = false;
+            }
+            "quick-switcher-empty" => {
+                app.account_mut().mru_chats = vec![
+                    SAMPLES[0].id.into(),
+                    SAMPLES[1].id.into(),
+                    SAMPLES[2].id.into(),
+                ];
+                app.quick_switcher.open();
+                app.refresh_quick_switcher();
+                app.quick_switcher.focus_input = false;
+            }
             "about" => app.dialog = Some(Dialog::About),
             "failed" => {
                 // The newest outgoing message in the open chat failed to send.
@@ -4030,6 +4626,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "group-admin"
             | "group-admin-menu"
             | "group-permissions"
+            | "join-requests"
             | "group-add-members"
             | "group-reset-link"
             | "group-remove-member" => {
@@ -4037,7 +4634,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 // member's menu, and the dialogs its actions open.
                 let group = FAMILY;
                 app.open_chat = Some(group.to_owned());
-                let view = if part == "group-permissions" {
+                let view = if matches!(part, "group-permissions" | "join-requests") {
                     InfoView::Permissions
                 } else {
                     InfoView::Overview
@@ -4051,6 +4648,11 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     ),
                 ));
                 match part {
+                    "join-requests" => {
+                        app.join_requests = Some(crate::group_admin::JoinRequests::Ready(vec![
+                            DOROTHY.to_owned(),
+                        ]))
+                    }
                     "group-admin-menu" => app.open_member_menu = Some(JONAS.to_owned()),
                     "group-add-members" => {
                         let existing = app
@@ -4087,6 +4689,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 info_sample(app, FAMILY, view);
             }
             "group-info"
+            | "group-info-members"
+            | "group-info-tags"
+            | "member-tag-edit"
             | "group-info-rename"
             | "group-info-locked"
             | "group-info-saving"
@@ -4103,8 +4708,42 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 {
                     chat.ephemeral_expiration = Some(86_400);
                 }
+                let member_demo = matches!(
+                    part,
+                    "group-info-members" | "group-info-tags" | "member-tag-edit"
+                );
+                if member_demo {
+                    if part != "group-info-members" {
+                        member_tags_sample(app);
+                    }
+                    if let Some(chat) = app.chats.iter_mut().find(|chat| chat.id == group) {
+                        chat.group_description = Some(String::new());
+                        if let Some(settings) = &mut chat.group_settings {
+                            settings.members_add = false;
+                            settings.members_share_link = false;
+                        }
+                    }
+                }
                 app.open_chat = Some(group.to_owned());
                 info_sample(app, group, InfoView::Overview);
+                if member_demo {
+                    // Keep the member rows in view at the normal demo height.
+                    app.set_info_media(ChatMedia {
+                        chat: group.to_owned(),
+                        ..Default::default()
+                    });
+                }
+                if part == "member-tag-edit" {
+                    app.chats
+                        .iter_mut()
+                        .find(|chat| chat.id == group)
+                        .unwrap()
+                        .update_own_member_tag(&[ME], "Organiser".to_owned());
+                    app.dialog = Some(Dialog::EditMemberTag {
+                        chat: group.to_owned(),
+                        draft: "Organiser".to_owned(),
+                    });
+                }
                 if part == "group-info-rename" {
                     app.group_name_edit = Some("Rust Berlin 🦀".to_owned());
                 }
@@ -4467,6 +5106,23 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             // One pinned message: its line under the chat header and its mark
             // on the bubble.
             "pinned" => pin_sample(app),
+            // The same, but the first pin's message never reached this
+            // computer.
+            "pinned-missing" => {
+                pin_sample(app);
+                if let Some(row) = app
+                    .chat_pins
+                    .get_mut(SAMPLES[0].id)
+                    .and_then(|rows| rows.first_mut())
+                {
+                    let id = std::mem::replace(&mut row.id, "not-stored".into());
+                    row.stored = false;
+                    row.text.clear();
+                    if let Some(ids) = app.pins.get_mut(SAMPLES[0].id) {
+                        ids.remove(&id);
+                    }
+                }
+            }
             "light" => {
                 app.settings.theme = ThemeChoice::Light;
             }
@@ -4479,6 +5135,25 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.settings.custom_theme_cache = Some(crate::theme::CustomTheme {
                     filename: "Messages light.json".into(),
                     palette: crate::theme::Palette::messages_light(),
+                });
+            }
+            "amoled" => {
+                app.settings.theme = ThemeChoice::Amoled;
+                app.settings.custom_theme = None;
+                app.settings.custom_theme_cache = None;
+            }
+            "whatsapp" => {
+                app.settings.theme = ThemeChoice::WhatsApp;
+                // An earlier `whatsapp-light` must not pin its light palette.
+                app.settings.custom_theme = None;
+                app.settings.custom_theme_cache = None;
+            }
+            // WhatsApp follows the system; this shows its light side anywhere.
+            "whatsapp-light" => {
+                app.settings.custom_theme = Some("WhatsApp light.json".into());
+                app.settings.custom_theme_cache = Some(crate::theme::CustomTheme {
+                    filename: "WhatsApp light.json".into(),
+                    palette: crate::theme::Palette::whatsapp_light(),
                 });
             }
             "login" => {
@@ -4596,7 +5271,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.conversations.insert(
                     ME.into(),
                     Conversation {
-                        messages,
+                        messages: messages.into(),
                         complete: true,
                         requested: true,
                         phone_exhausted: true,
@@ -4627,6 +5302,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     state: if part == "link-preview" {
                         crate::app::LinkPreviewState::Ready(crate::model::ComposedPreview {
                             preview: LinkPreview {
+image_sha256: None,
+                video: false,
+                image: None,
                                 url: LINK.to_owned(),
                                 title: Some("spotifast.rocks".into()),
                                 description: Some(
@@ -4704,6 +5382,16 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 ]
                 .join("\n");
                 app.focus_composer = true;
+            }
+            // A selected word with the formatting bar over it, just made bold.
+            "composer-format" => {
+                app.open_chat = Some(SAMPLES[0].id.to_owned());
+                app.composer = "Dinner moved to eight, not seven 🍝".to_owned();
+                app.actions.push(crate::model::Action::FormatComposer {
+                    format: crate::model::ComposerFormat::Bold,
+                    start: 16,
+                    end: 21,
+                });
             }
             // The strips above the composer: a reply, an edit, and a voice
             // message WhatsApp refused.
@@ -4893,8 +5581,13 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             // A list wide enough for the whole chip row, which scrolls out of
             // sight at the default width.
             "wide" => app.settings.sidebar_width = 560.0,
-            "search" => {
-                app.search = "do".into();
+            "search-groups" => app.search = "Jonas".into(),
+            "search" | "search-photos" => {
+                if part == "search-photos" {
+                    app.search_kind = crate::model::SearchKind::Photos;
+                } else {
+                    app.search = "do".into();
+                }
                 let mut hits = Vec::new();
                 for (chat, id) in [
                     ("120363012345678901@g.us", "group-reply"),
@@ -4908,6 +5601,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     {
                         hits.push(message.clone());
                     }
+                }
+                if part == "search-photos" {
+                    hits.retain(|message| matches!(message.content, Content::Image { .. }));
                 }
                 hits.sort_by_key(|message| std::cmp::Reverse(message.timestamp));
                 app.search_hits = hits;
@@ -4948,7 +5644,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     }
                 }
             }
-            "voice" => {
+            "voice" | "audio-controls" => {
                 // Use a valid clip for playback tests.
                 let tone: Vec<f32> = (0..crate::voice::RATE * 6)
                     .map(|i| {
@@ -4980,6 +5676,67 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                         *seconds = Some(6);
                     }
                 }
+            }
+            // With "voice": its first voice message is the paused previous
+            // clip and the second is playing in the same chat.
+            "voice-previous" => {
+                let open = app.open_chat.clone().unwrap_or_default();
+                let path = app.dirs.media_cache_dir().join("demo-voice.ogg");
+                app.player.hold_paused_in(&open, "ada-voice");
+                app.player
+                    .toggle_in(&open, "you-voice", &path, true)
+                    .expect("the synthetic voice file starts loading");
+                app.player.stop_active();
+                app.player.hold_playing_in(&open, "you-voice");
+                app.play_clip_from(&open);
+            }
+            // With "voice": another chat plays a synthetic voice message while
+            // the bar shows the paused previous clip from the first chat.
+            "voice-previous-bar" => {
+                let open = app.open_chat.clone().unwrap_or_default();
+                let other = app
+                    .chats
+                    .iter()
+                    .map(|chat| chat.id.clone())
+                    .find(|id| *id != open)
+                    .unwrap_or_default();
+                let path = app.dirs.media_cache_dir().join("demo-voice.ogg");
+                let mut row = app
+                    .conversations
+                    .get(&open)
+                    .and_then(|conversation| conversation.message("ada-voice"))
+                    .cloned()
+                    .expect("the synthetic voice fixture has ada-voice");
+                row.id = "other-voice".into();
+                row.chat = other.clone();
+                row.sender = other.clone();
+                row.sender_name = None;
+                row.from_me = false;
+                row.timestamp = crate::util::now() - 30;
+                row.status = Delivery::None;
+                row.delivered_at = None;
+                row.read_at = None;
+                row.quoted = None;
+                row.reactions.clear();
+                row.history_order = None;
+                row.edited = false;
+                row.mentions.clear();
+                row.forwarded = false;
+                row.thumbnail = None;
+                app.conversations
+                    .entry(other.clone())
+                    .or_default()
+                    .messages
+                    .push(row);
+                app.player.hold_paused_in(&open, "ada-voice");
+                app.player
+                    .toggle_in(&other, "other-voice", &path, true)
+                    .expect("the synthetic voice file starts loading");
+                app.player.stop_active();
+                app.player.hold_playing_in(&other, "other-voice");
+                app.play_clip_from(&other);
+                app.open_chat = Some(other);
+                app.scroll_to_bottom = true;
             }
             "recording" => app.recording = Some(crate::audio::Recorder::rehearsal()),
             "recording-paused" => {
@@ -5034,7 +5791,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     .iter()
                     .flat_map(crate::model::MediaItem::of_message)
                     .collect();
-                app.conversations.get_mut(&chat).unwrap().messages = rows;
+                app.conversations.get_mut(&chat).unwrap().messages = rows.into();
                 app.viewer_media_chat = Some(chat.clone());
                 app.image_preview = Some(crate::image_preview::PreviewState::new(
                     selected,
@@ -5132,6 +5889,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 });
                 app.composer = "Large synthetic pasted photo".into();
             }
+            "staged-photo" => {
+                let (photo, _) = sample_files(app);
+                app.stage(crate::app::Pending::File(photo));
+            }
             "staged" => {
                 let (photo, _) = sample_files(app);
                 let side = 48usize;
@@ -5154,6 +5915,33 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.stage(crate::app::Pending::File("/tmp/notes.pdf".into()));
                 app.composer = "Look at these".into();
             }
+            // A clip staged to go as a video message, with a photo after it.
+            "staged-video" | "staged-video-playing" => {
+                let clip = stock::save(
+                    &app.dirs.media_cache_dir(),
+                    "Launch rehearsal.mp4",
+                    stock::VIDEO,
+                );
+                let (photo, _) = sample_files(app);
+                let id = app.stage(crate::app::Pending::File(clip.clone()));
+                app.stage(crate::app::Pending::File(photo));
+                app.composer = "Take two, with the countdown".into();
+                // Screenshots stay quiet.
+                app.video.silence();
+                if part == "staged-video-playing" {
+                    app.actions.push(crate::model::Action::PlayVideo {
+                        message: crate::ui::attachment_preview::video_key(id),
+                        path: clip,
+                    });
+                }
+            }
+            // An MP4 the review cannot show: no file behind the name, as a
+            // codec the player does not decode leaves no still either.
+            "staged-video-unplayable" => {
+                let clip = app.dirs.media_cache_dir().join("Rehearsal in HEVC.mp4");
+                app.stage(crate::app::Pending::File(clip));
+                app.composer = "Does this one open for you?".into();
+            }
             // Opens the cropper on a sample picture. The demo has no worker
             // to read a picture's size, so it is read here instead.
             "crop" => {
@@ -5168,9 +5956,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     width,
                     height,
                 ));
-                app.picture_brush.tool = crate::model::PictureTool::Crop;
             }
-            "picture-marks" => {
+            "marked-photo" => {
                 let (photo, _) = sample_files(app);
                 let (width, height) = image::image_dimensions(&photo).unwrap_or((4, 3));
                 let target = app.stage(crate::app::Pending::File(photo.clone()));
@@ -5180,42 +5967,22 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     width,
                     height,
                 );
-                edit.marks = picture_marks(width as f32, height as f32);
-                app.picture_edit = Some(edit);
-                app.picture_brush = crate::model::Brush {
-                    tool: crate::model::PictureTool::Highlighter,
-                    ink: crate::model::Ink::Yellow,
-                    thickness: crate::model::Thickness::Thick,
-                };
-            }
-            // Beside a page that opens the editor, picks what it draws with.
-            "tool-pen" => app.picture_brush.tool = crate::model::PictureTool::Pen,
-            "tool-arrow" => app.picture_brush.tool = crate::model::PictureTool::Arrow,
-            "tool-rectangle" => app.picture_brush.tool = crate::model::PictureTool::Rectangle,
-            "picture-pixelate" => {
-                let (width, height) = (720u32, 420u32);
-                let rgba = print_screenshot(width, height);
-                let target = app.stage(crate::app::Pending::Picture {
-                    width: width as usize,
-                    height: height as usize,
-                    rgba: std::sync::Arc::new(rgba.clone()),
-                    texture: None,
+                edit.marks.push(crate::model::PictureMark::Stroke {
+                    points: vec![
+                        (width as f32 * 0.2, height as f32 * 0.2),
+                        (width as f32 * 0.8, height as f32 * 0.7),
+                    ],
+                    color: [246, 70, 80],
+                    radius: width as f32 * 0.01,
                 });
-                let mut edit = crate::model::PictureEdit::new(
-                    target,
-                    crate::model::PictureSource::Pasted(std::sync::Arc::new(rgba)),
-                    width,
-                    height,
-                );
-                edit.marks = vec![crate::model::Mark::Pixelate {
-                    from: [40.0, 130.0],
-                    to: [520.0, 190.0],
-                }];
                 app.picture_edit = Some(edit);
-                app.picture_brush.tool = crate::model::PictureTool::Pixelate;
             }
             "archived" => app.show_archived = true,
             "labels" | "label-chips" => labels_sample(app),
+            "label-menu" => {
+                labels_sample(app);
+                app.open_label_menu = app.open_chat.clone();
+            }
             "label-filter" => {
                 labels_sample(app);
                 app.label_filter = Some("label-work".into());
@@ -5244,6 +6011,39 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.page = Page::Communities;
                 app.open_chat = None;
             }
+            "community-create" => {
+                communities_sample(app);
+                app.page = Page::Communities;
+                app.open_chat = None;
+                app.selected_community = Some(COMMUNITY.into());
+                app.dialog = Some(Dialog::CreateCommunity);
+            }
+            "community-members" => {
+                communities_sample(app);
+                app.page = Page::Communities;
+                app.open_chat = None;
+                let community = COMMUNITY.to_owned();
+                app.selected_community = Some(community.clone());
+                app.community_ui.members_chat = Some(community.clone());
+                app.community_ui.members = vec![
+                    crate::model::CommunityMember {
+                        id: "491702222222@s.whatsapp.net".into(),
+                        is_owner: true,
+                        is_admin: true,
+                    },
+                    crate::model::CommunityMember {
+                        id: "491701111111@s.whatsapp.net".into(),
+                        is_owner: false,
+                        is_admin: false,
+                    },
+                    crate::model::CommunityMember {
+                        id: "491703333333@s.whatsapp.net".into(),
+                        is_owner: false,
+                        is_admin: false,
+                    },
+                ];
+                app.dialog = Some(Dialog::CommunityMembers(community));
+            }
             // A community's group in the chat list and open, with its info
             // panel (`community-chat`) or without (`community-badges`).
             "community-chat" | "community-badges" => {
@@ -5252,6 +6052,16 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.open_chat = Some(SAMPLES[1].id.to_owned());
                 if part == "community-chat" {
                     info_sample(app, SAMPLES[1].id, InfoView::Overview);
+                }
+            }
+            "community-announcements" | "announcement-replies" => {
+                announcement_sample(app);
+                if part == "announcement-replies" {
+                    app.dialog = Some(Dialog::AnnouncementReplies {
+                        chat: SAMPLES[6].id.into(),
+                        message: "meetup".into(),
+                        target_reply: None,
+                    });
                 }
             }
             "chat-search" => chat_search_sample(app, "engine"),
@@ -5365,6 +6175,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.sticker_view = app.stickers_received.first().map(|path| {
                     let mut view = crate::image_preview::StickerPreview::new(path.clone());
                     view.sound = Some("ada-audio-sticker".to_owned());
+                    view.sound_chat = Some(SAMPLES[0].id.to_owned());
                     view
                 });
             }
@@ -5423,7 +6234,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 let at = crate::util::now() - age;
                 let text = Content::text("Lunch at one, by the *old* bridge?");
                 app.conversations.get_mut(chat).unwrap().messages =
-                    vec![message(chat, "edit-menu", true, at, text)];
+                    vec![message(chat, "edit-menu", true, at, text)].into();
                 app.open_chat = Some(chat.into());
                 app.typing.clear();
                 app.open_message_menu = message_menu(app, "edit-menu");
@@ -5538,6 +6349,11 @@ fn phone_menu_sample(app: &mut App) {
 pub fn page_popup(page: &str) -> Option<egui::Id> {
     page.split(',').find_map(|part| match part.trim() {
         "phone-menu" => Some(phone_menu_popup_id()),
+        "audio-controls" => Some(
+            crate::ui::conversation::bubble_id(SAMPLES[0].id, "ada-voice")
+                .with("audio-controls")
+                .with("popup"),
+        ),
         "reaction-list" => Some(
             crate::ui::conversation::bubble_id(SAMPLES[1].id, "group-photo").with("reaction-list"),
         ),
@@ -5586,6 +6402,7 @@ fn pin_sample(app: &mut App) {
             id: id.into(),
             pinned_at: sent_at + after,
             expires_at: sent_at + 7 * 24 * 60 * 60,
+            stored: true,
             text: text.into(),
             from_me: true,
             sent_at,
@@ -5886,9 +6703,11 @@ pub fn call_sample(app: &mut App, incoming: bool, video: bool) {
             .then(|| std::time::Instant::now() - std::time::Duration::from_secs(221)),
         muted: false,
         camera_on: video,
+        sharing_screen: false,
         speaker_muted: false,
         remote_video: video && !incoming,
         video_requested: false,
+        peer_screen: false,
         outcome: None,
         peer_audio: None,
         lost_devices: Vec::new(),
@@ -5934,6 +6753,7 @@ pub fn group_call_sample(app: &mut App, incoming: bool, video: bool) {
                     id: (*id).to_owned(),
                     joined: *joined,
                     video: sending(id),
+                    screen: false,
                 })
                 .collect(),
         });
@@ -6704,7 +7524,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_mention_opens_contact_info() {
+    fn clicking_an_unsaved_mention_opens_its_direct_chat() {
         let mut app = app();
         let group = SAMPLES[1].id;
         let contact = "12025550142@s.whatsapp.net";
@@ -6723,7 +7543,7 @@ mod tests {
             },
             crate::mentions::everyone_ref(),
         ];
-        app.conversations.get_mut(group).unwrap().messages = vec![row];
+        app.conversations.get_mut(group).unwrap().messages = vec![row].into();
 
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
@@ -6735,65 +7555,8 @@ mod tests {
                 .any(|(name, role, _)| name == "@all" && *role == egui::accesskit::Role::Button)
         );
         click_review_button(&mut app, &ctx, &label);
-        assert_eq!(app.open_chat.as_deref(), Some(group));
-        assert_eq!(
-            app.info.as_ref().map(|info| info.chat.as_str()),
-            Some(contact)
-        );
-    }
-
-    /// The reaction chip shows only emoji and a count, so who reacted is its
-    /// description for a screen reader, whether or not the tooltip is open.
-    #[test]
-    fn a_reaction_chip_describes_who_reacted() {
-        let mut app = app();
-        let group = SAMPLES[1].id;
-        app.open_chat = Some(group.into());
-        let mut row = message(
-            group,
-            "fixture-reaction",
-            false,
-            crate::util::now(),
-            Content::text("Hello"),
-        );
-        row.reactions = vec![crate::model::Reaction {
-            sender: "me".into(),
-            from_me: true,
-            emoji: "👍".into(),
-        }];
-        app.conversations.get_mut(group).unwrap().messages = vec![row];
-        let ctx = egui::Context::default();
-        ctx.enable_accesskit();
-        app.attach(&ctx);
-        let mut described = false;
-        for _ in 0..3 {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1180.0, 780.0),
-                    )),
-                    ..Default::default()
-                },
-                |ui| {
-                    let ctx = ui.ctx().clone();
-                    app.background_frame(&ctx);
-                    app.frame_ui(ui);
-                },
-            );
-            output.textures_delta.clear();
-            described = output
-                .platform_output
-                .accesskit_update
-                .expect("accessibility tree")
-                .nodes
-                .iter()
-                .any(|(_, node)| {
-                    node.description()
-                        .is_some_and(|text| text.starts_with("👍: ") && text.contains("You"))
-                });
-        }
-        assert!(described, "the chip says who reacted");
+        assert_eq!(app.open_chat.as_deref(), Some(contact));
+        assert!(app.chat(contact).is_some());
     }
 
     #[test]
@@ -7121,6 +7884,72 @@ mod tests {
         }
     }
 
+    /// The results offer to ask the phone for the votes, once at a time.
+    #[test]
+    fn poll_results_can_ask_the_phone_for_the_votes() {
+        let mut app = app();
+        app.backend.record_demo_commands();
+        poll_sample(&mut app, true, true);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let button = |app: &mut App| {
+            accessible_nodes(app, &ctx, Vec::new())
+                .into_iter()
+                .find(|(label, _, _)| label == "Get all votes from your phone")
+                .map(|(_, _, centre)| centre)
+        };
+        let at = button(&mut app).expect("the results offer it");
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        accessible_nodes(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(at), click(true)],
+        );
+        accessible_nodes(&mut app, &ctx, vec![click(false)]);
+        render(&mut app, &ctx);
+        assert!(
+            app.backend
+                .take_demo_commands()
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    crate::backend::Command::RefreshPoll { message, again: true, .. }
+                        if message == "poll-demo"
+                ))
+        );
+        assert!(button(&mut app).is_none(), "not while the phone is asked");
+    }
+
+    #[test]
+    fn the_results_of_a_deleted_poll_offer_nothing_to_ask_for() {
+        let mut app = app();
+        poll_sample(&mut app, true, true);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        app.apply_backend_event(
+            crate::backend::Event::MessageDeleted {
+                chat: SAMPLES[0].id.into(),
+                id: "poll-demo".into(),
+            },
+            true,
+        );
+        let nodes = accessible_nodes(&mut app, &ctx, Vec::new());
+        assert!(
+            !nodes
+                .iter()
+                .any(|(label, _, _)| label == "Get all votes from your phone")
+        );
+    }
+
     #[test]
     fn poll_results_keep_zero_vote_options_visible() {
         let mut app = app();
@@ -7346,7 +8175,7 @@ mod tests {
     }
 
     #[test]
-    fn poll_results_open_only_with_votes_and_ballots_send_choices() {
+    fn poll_results_open_with_and_without_votes_and_ballots_send_choices() {
         for voted in [false, true] {
             let mut app = app();
             poll_sample(&mut app, voted, false);
@@ -7372,9 +8201,9 @@ mod tests {
                 vec![egui::Event::PointerMoved(rect.center()), click(true)],
             );
             frame_with(&mut app, &ctx, vec![click(false)]);
-            assert_eq!(
+            assert!(
                 matches!(app.dialog, Some(Dialog::PollResults { .. })),
-                voted
+                "voted: {voted}"
             );
             assert!(
                 !app.backend
@@ -7383,6 +8212,8 @@ mod tests {
                     .any(|c| matches!(c, crate::backend::Command::VotePoll { .. }))
             );
             if !voted {
+                app.dialog = None;
+                render(&mut app, &ctx);
                 let rect = ctx
                     .data(|data| data.get_temp::<egui::Rect>(bubble.with(("poll-option", 1usize))))
                     .unwrap();
@@ -8477,6 +9308,7 @@ mod tests {
                 id: last,
                 pinned_at: at - 30,
                 expires_at: at + 7 * 24 * 60 * 60,
+                stored: true,
                 text: String::new(),
                 from_me: false,
                 sent_at: at,
@@ -9453,6 +10285,137 @@ mod tests {
         assert_eq!(app.voice_elsewhere(), None);
     }
 
+    /// In another chat, the bar shows the previous clip paused at its saved
+    /// place with its own chat title, time and progress, even while the
+    /// current chat's clip is on screen.
+    #[test]
+    fn the_voice_bar_shows_a_paused_previous_clip_in_another_chat() {
+        let mut app = app();
+        apply_flags(&mut app, Some("voice"));
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let open = app.open_chat.clone().expect("the sample opens a chat");
+        let other = app
+            .chats
+            .iter()
+            .map(|chat| chat.id.clone())
+            .find(|id| *id != open)
+            .expect("another chat");
+        let path = app.dirs.media_cache_dir().join("demo-voice.ogg");
+        app.player.hold_paused_in(&other, "other-voice");
+        app.player
+            .toggle_in(&open, "you-voice", &path, true)
+            .expect("switches from the other chat's clip");
+        app.player.stop_active();
+        app.player.hold_paused_in(&open, "you-voice");
+        app.play_clip_from(&open);
+        assert_eq!(
+            app.voice_elsewhere(),
+            Some((other.clone(), "other-voice".into()))
+        );
+        let kept = app.player.status_for(&other, "other-voice");
+        assert_eq!(kept.state, crate::audio::State::Paused);
+        assert_eq!(kept.position, std::time::Duration::from_secs(1));
+        assert_eq!(kept.total, std::time::Duration::from_secs(4));
+        render(&mut app, &ctx);
+        assert_eq!(
+            app.voice_elsewhere(),
+            Some((other, "other-voice".into())),
+            "the bar stays on the paused previous clip"
+        );
+    }
+
+    /// With no chat open, a paused previous clip has no bar; active playback
+    /// keeps its existing no-chat bar.
+    #[test]
+    fn a_paused_previous_clip_has_no_bar_without_a_chat() {
+        let mut app = app();
+        apply_flags(&mut app, Some("voice"));
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let open = app.open_chat.clone().expect("the sample opens a chat");
+        let other = app
+            .chats
+            .iter()
+            .map(|chat| chat.id.clone())
+            .find(|id| *id != open)
+            .expect("another chat");
+        app.player.hold_paused_in(&open, "ada-voice");
+        app.player
+            .toggle_in(
+                &other,
+                "other-clip",
+                std::path::Path::new("missing.ogg"),
+                true,
+            )
+            .expect("switches from the open chat's clip");
+        app.player.stop_active();
+        assert_eq!(
+            app.player.status_for(&open, "ada-voice").state,
+            crate::audio::State::Paused
+        );
+        app.open_chat = None;
+        assert_eq!(app.voice_elsewhere(), None);
+        render(&mut app, &ctx);
+        assert_eq!(app.voice_elsewhere(), None);
+    }
+
+    /// A paused previous voice message's bubble shows its saved place and
+    /// its play button resumes from there, not from the start.
+    #[test]
+    fn a_paused_previous_voice_bubble_shows_its_place_and_resumes_from_it() {
+        let mut app = app();
+        apply_flags(&mut app, Some("voice"));
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let open = app.open_chat.clone().expect("the sample opens a chat");
+        let path = app.dirs.media_cache_dir().join("demo-voice.ogg");
+        app.player.hold_paused_in(&open, "ada-voice");
+        app.player
+            .toggle_in(&open, "you-voice", &path, true)
+            .expect("switches from the first voice message");
+        app.player.stop_active();
+        app.player.hold_paused_in(&open, "you-voice");
+        app.play_clip_from(&open);
+        render(&mut app, &ctx);
+        let kept = app.player.status_for(&open, "ada-voice");
+        assert_eq!(kept.state, crate::audio::State::Paused);
+        assert_eq!(kept.position, std::time::Duration::from_secs(1));
+        assert_eq!(kept.total, std::time::Duration::from_secs(4));
+        let controls = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(
+                    crate::ui::conversation::bubble_id(&open, "ada-voice").with("player-controls"),
+                )
+            })
+            .expect("the paused bubble draws its controls");
+        let play = egui::pos2(controls.left() + 18.0, controls.center().y);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: play,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(play)]);
+        frame_with(&mut app, &ctx, vec![button(true)]);
+        frame_with(&mut app, &ctx, vec![button(false)]);
+        render(&mut app, &ctx);
+        assert!(
+            app.player.is_active(&open, "ada-voice"),
+            "the paused bubble's play button resumes it"
+        );
+        let status = app.player.status_for(&open, "ada-voice");
+        if status.state == crate::audio::State::Loading {
+            assert_eq!(app.player.decoding_start(), Some(0.25));
+        } else {
+            assert!(
+                status.position >= std::time::Duration::from_millis(1_500),
+                "resumes from the saved second, not 0:00: {:?}",
+                status.position
+            );
+        }
+    }
+
     /// One frame with the window focused or not, as the platform reports it.
     fn frame_with_window_focus(app: &mut App, ctx: &egui::Context, focused: bool) {
         let mut input = egui::RawInput {
@@ -10293,6 +11256,8 @@ mod tests {
         let target = on.app.conversations[&on.chat].messages[0].clone();
         let conversation = on.app.conversations.get_mut(&on.chat).unwrap();
         conversation.message_mut("key-fixture").unwrap().quoted = Some(crate::model::Quoted {
+            announcement_reply: false,
+            announcement_parent: None,
             labelled: None,
             chat: None,
             id: target.id.clone(),
@@ -10319,6 +11284,8 @@ mod tests {
         );
         let conversation = on.app.conversations.get_mut(&on.chat).unwrap();
         conversation.message_mut("key-fixture").unwrap().quoted = Some(crate::model::Quoted {
+            announcement_reply: false,
+            announcement_parent: None,
             labelled: None,
             chat: None,
             id: target.id.clone(),
@@ -10504,6 +11471,8 @@ mod tests {
         let target = on.app.conversations[&on.chat].messages[0].clone();
         let conversation = on.app.conversations.get_mut(&on.chat).unwrap();
         conversation.message_mut("key-fixture").unwrap().quoted = Some(crate::model::Quoted {
+            announcement_reply: false,
+            announcement_parent: None,
             labelled: None,
             chat: None,
             id: target.id.clone(),
@@ -11393,6 +12362,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn forward_request_ignores_a_message_missing_from_the_conversation() {
+        let mut app = app();
+        media_album_sample(&mut app, true);
+        let chat = app.open_chat.clone().unwrap();
+        let messages = &app.conversations.get(&chat).unwrap().messages;
+        let mut missing = messages[0].clone();
+        missing.id = "gone".into();
+        assert_eq!(
+            crate::ui::conversation::forward_request(messages, &missing),
+            None
+        );
+    }
+
+    /// F on an album member forwards the whole protocol album in source order.
+    #[test]
+    fn f_on_an_album_member_forwards_the_whole_album() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let ids = album_fixture(&mut app, 3);
+        let chat = app.open_chat.clone().unwrap();
+        render(&mut app, &ctx);
+        focus_messages(&mut app, &ctx);
+        app.message_cursor.insert(chat.clone(), ids[2].clone());
+        press_key(&mut app, &ctx, egui::Key::F, egui::Modifiers::NONE);
+        assert_eq!(
+            app.dialog,
+            Some(Dialog::Forward {
+                chat,
+                messages: ids,
+            })
+        );
+    }
+
     /// A call in the chat is a record, with no replies, reactions or
     /// deletion in its menu: only Space, Enter and Shift+F10 act on it, each
     /// opening that menu with focus on calling back.
@@ -11672,123 +12677,6 @@ mod tests {
         assert!(app.picture_edit.is_none(), "keeping the crop closes it");
     }
 
-    /// Keeping a drawn-on picture writes the marks into the staged file and
-    /// remembers them apart, so they can still be taken back.
-    #[test]
-    fn keeping_marks_draws_them_and_reopening_finds_them_editable() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        apply_flags(&mut app, Some("picture-marks"));
-        render(&mut app, &ctx);
-        let edit = app.picture_edit.clone().expect("the editor is open");
-        let (target, marks) = (edit.target, edit.marks.clone());
-        assert_eq!(marks.len(), 5);
-        let plain = crate::backend::picture_edit::write(
-            &crate::model::PictureOrigin {
-                marks: Vec::new(),
-                ..edit.origin()
-            },
-            &app.dirs.media_cache_dir().join("plain"),
-        )
-        .expect("writes the picture without marks");
-        app.actions.push(crate::model::Action::ApplyPictureEdit);
-        render(&mut app, &ctx);
-        crate::demo::tour::respond(&mut app);
-        let at = app.staged_at(target).expect("still staged");
-        let path = match &app.pending[at].item {
-            crate::app::Pending::File(path) => path.clone(),
-            _ => panic!("the edit leaves a file staged"),
-        };
-        assert_ne!(
-            std::fs::read(&path).unwrap(),
-            std::fs::read(&plain).unwrap(),
-            "the marks are in the written picture"
-        );
-        app.actions.push(crate::model::Action::EditPicture(target));
-        render(&mut app, &ctx);
-        let again = app.picture_edit.as_ref().expect("the editor opened again");
-        assert_eq!(again.marks, marks, "each mark can still be undone");
-        assert!(
-            matches!(&again.source, crate::model::PictureSource::File(source) if *source != path),
-            "drawn from the original, not the written copy"
-        );
-    }
-
-    /// Each drawing tool shows its own cursor over the picture instead of the
-    /// system's, and the crop can be seen to move where it can be moved.
-    #[test]
-    fn the_picture_editors_cursor_follows_the_tool() {
-        use crate::model::PictureTool;
-        use egui::CursorIcon;
-        let mut app = app();
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        apply_flags(&mut app, Some("crop"));
-        let at = egui::pos2(590.0, 390.0);
-        let frame = |app: &mut App, pos: egui::Pos2| {
-            // Hovering follows the widgets of the frame before.
-            for _ in 0..2 {
-                render_events(app, &ctx, vec![egui::Event::PointerMoved(pos)]);
-            }
-            let output = render_events(app, &ctx, vec![egui::Event::PointerMoved(pos)]);
-            // The pointer's picture, by the texture it is painted from.
-            let drawn: Vec<egui::TextureId> = output
-                .shapes
-                .iter()
-                .filter_map(|clipped| match &clipped.shape {
-                    egui::Shape::Rect(shape)
-                        if shape.rect.size() == egui::Vec2::splat(44.0)
-                            && shape.rect.contains(pos) =>
-                    {
-                        shape.brush.as_ref().map(|brush| brush.fill_texture_id)
-                    }
-                    _ => None,
-                })
-                .collect();
-            (output.platform_output.cursor_icon, drawn)
-        };
-        let mut seen = Vec::new();
-        for tool in PictureTool::ALL {
-            if tool == PictureTool::Crop {
-                continue;
-            }
-            app.picture_brush.tool = tool;
-            let (icon, drawn) = frame(&mut app, at);
-            assert_eq!(icon, CursorIcon::None, "{tool:?} draws its own cursor");
-            assert_eq!(drawn.len(), 1, "{tool:?} shows one pointer");
-            assert!(!seen.contains(&drawn), "{tool:?} looks like another tool");
-            seen.push(drawn);
-        }
-        app.picture_brush.tool = PictureTool::Pen;
-        for ink in crate::model::Ink::ALL {
-            if ink == crate::model::Brush::default().ink {
-                continue;
-            }
-            app.picture_brush.ink = ink;
-            let (_, drawn) = frame(&mut app, at);
-            assert_eq!(drawn.len(), 1, "{ink:?} shows one pointer");
-            assert!(!seen.contains(&drawn), "{ink:?} looks like another ink");
-            seen.push(drawn);
-        }
-        let (icon, _) = frame(&mut app, egui::pos2(4.0, 390.0));
-        assert_eq!(icon, CursorIcon::Default, "beside the picture");
-
-        app.picture_brush.tool = PictureTool::Crop;
-        let (icon, _) = frame(&mut app, at);
-        assert_eq!(icon, CursorIcon::Default, "the whole picture cannot move");
-        let edit = app.picture_edit.as_mut().expect("the editor is open");
-        let (width, height) = (edit.width, edit.height);
-        edit.crop = crate::model::PictureCrop {
-            x: width / 4,
-            y: height / 4,
-            width: width / 2,
-            height: height / 2,
-        };
-        let (icon, _) = frame(&mut app, at);
-        assert_eq!(icon, CursorIcon::Grab, "a smaller crop can");
-    }
-
     /// A shared contact's buttons run across the foot of its bubble: to write
     /// to the person, and to save someone not known yet.
     #[test]
@@ -11997,88 +12885,6 @@ mod tests {
         }
     }
 
-    /// The editor's controls stay inside the window and clear of each other,
-    /// from the smallest window ZapFast allows to a wide one, with the inks
-    /// shown and without them.
-    #[test]
-    fn the_picture_editors_controls_fit_every_window() {
-        let editor =
-            egui::LayerId::new(egui::Order::Foreground, crate::ui::image_editor::area_id());
-        for size in [
-            egui::vec2(400.0, 300.0),
-            egui::vec2(480.0, 720.0),
-            egui::vec2(700.0, 500.0),
-            egui::vec2(1180.0, 780.0),
-        ] {
-            for (page, mac) in [
-                ("picture-marks", false),
-                ("picture-marks", true),
-                ("crop", false),
-                ("crop", true),
-            ] {
-                let mut app = self::app();
-                let ctx = egui::Context::default();
-                app.attach(&ctx);
-                if mac {
-                    crate::theme::preview_macos(&ctx);
-                }
-                apply_flags(&mut app, Some(page));
-                render_sized(&mut app, &ctx, size);
-                let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-                let buttons: Vec<egui::Rect> = ctx.viewport(|viewport| {
-                    viewport
-                        .prev_pass
-                        .widgets
-                        .layers()
-                        .filter(|(layer, _)| **layer == editor)
-                        .flat_map(|(_, widgets)| widgets.iter())
-                        // The area itself senses the window's whole size.
-                        .filter(|widget| {
-                            widget.visible
-                                && widget.sense.senses_click()
-                                && widget.interact_rect != window
-                        })
-                        // Not `interact_rect`, which is cut off at the window.
-                        .map(|widget| widget.rect)
-                        .collect()
-                });
-                if mac {
-                    let lights = egui::Rect::from_min_size(
-                        window.min,
-                        egui::vec2(
-                            crate::theme::traffic_light_inset(&ctx),
-                            crate::theme::TOP_BAR_HEIGHT,
-                        ),
-                    );
-                    assert!(
-                        buttons
-                            .iter()
-                            .all(|button| !button.shrink(0.5).intersects(lights)),
-                        "{page} at {size:?}: a button under the traffic lights"
-                    );
-                }
-                let least = if page == "crop" { 10 } else { 20 };
-                assert!(
-                    buttons.len() >= least,
-                    "{page} at {size:?}: {} buttons",
-                    buttons.len()
-                );
-                for (at, button) in buttons.iter().enumerate() {
-                    assert!(
-                        window.contains_rect(*button),
-                        "{page} at {size:?}: {button:?} leaves the window"
-                    );
-                    for other in &buttons[at + 1..] {
-                        assert!(
-                            !button.shrink(0.5).intersects(other.shrink(0.5)),
-                            "{page} at {size:?}: {button:?} overlaps {other:?}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn reopening_a_cropped_pasted_picture_finds_its_pixels_again() {
         let mut app = app();
@@ -12104,16 +12910,18 @@ mod tests {
         // What keeping a crop leaves behind: a file in the strip, and the
         // pixels it came from remembered against that attachment.
         app.pending[at].item = crate::app::Pending::File("/fixture/edited.jpg".into());
+        app.pending[at].preview = None;
+        app.picture_texture = None;
         app.picture_origins.insert(
             target,
             crate::model::PictureOrigin {
-                source: crate::model::PictureSource::Pasted(rgba),
-                file: None,
+                source: crate::model::PictureSource::Pasted(rgba.clone()),
                 width,
                 height,
                 crop: crate::model::PictureCrop::full(width, height),
                 turns: 0,
                 marks: Vec::new(),
+                hd: true,
             },
         );
         app.actions.push(crate::model::Action::EditPicture(target));
@@ -12125,10 +12933,47 @@ mod tests {
             ),
             "the cropper opened on the pixels it came from"
         );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.picture_texture.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            render(&mut app, &ctx);
+        }
         assert!(
             app.picture_texture.is_some(),
-            "and found something to draw them with, rather than an empty frame"
+            "backend preview reached the editor"
         );
+        let reopened = egui::Context::default();
+        app.attach(&reopened);
+        assert!(
+            app.picture_texture.is_none(),
+            "a new window drops the old texture"
+        );
+        render(&mut app, &reopened);
+        assert!(
+            app.picture_texture.is_some(),
+            "the prepared pixels recreate the editor texture after reopening"
+        );
+    }
+
+    #[test]
+    fn marked_editor_reuses_rendered_pixels_after_window_recreation() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("marked-photo"));
+        render(&mut app, &ctx);
+        let edit = app.picture_edit.as_ref().expect("editor is open");
+        let key = crate::ui::image_editor::preview_key(edit);
+        assert_eq!(app.picture_marked_requested.as_ref(), Some(&key));
+        app.picture_marked_ready = Some((key, egui::ColorImage::example()));
+        render(&mut app, &ctx);
+        assert!(app.picture_marked_texture.is_some());
+
+        let reopened = egui::Context::default();
+        app.attach(&reopened);
+        assert!(app.picture_marked_texture.is_none());
+        render(&mut app, &reopened);
+        assert!(app.picture_marked_texture.is_some());
     }
 
     #[test]
@@ -12266,14 +13111,7 @@ mod tests {
         events
             .send(crate::backend::Event::PictureInspected {
                 target,
-                result: Ok(crate::model::InspectedPicture {
-                    width,
-                    height,
-                    file: crate::model::PictureFile {
-                        hash: String::new(),
-                        bytes: Vec::new().into(),
-                    },
-                }),
+                result: Ok((width, height)),
             })
             .unwrap();
         frame(
@@ -12451,6 +13289,8 @@ mod tests {
             "new-contact-number",
             "carousel-viewer",
             "media-album",
+            "album-forward",
+            "album-forward,light",
             "media-album-three",
             "media-album-three,light",
             "media-album-five",
@@ -12485,6 +13325,11 @@ mod tests {
             "motion-preview",
             "motion-viewer",
             "voice-presence",
+            "tiktok-video",
+            "tiktok-video-ready",
+            "video-preview",
+            "video-preview-edited",
+            "history-recovery",
             "video",
             "video-playing",
             "video-expanded",
@@ -12520,6 +13365,8 @@ mod tests {
             "wallpaper,theme=Nord.json",
             "wallpaper-image",
             "update",
+            "update-banner",
+            "update-banner,light",
             "update-downloading",
             "update-ready",
             "update-failed",
@@ -12538,6 +13385,8 @@ mod tests {
             "theme=Rose Pine Dawn.json",
             "theme=Tokyo Night.json",
             "shortcuts",
+            "quick-switcher",
+            "quick-switcher-empty",
             "about",
             "failed",
             "info",
@@ -12549,6 +13398,10 @@ mod tests {
             "info-docs",
             "info-links",
             "group-info",
+            "group-info-tags",
+            "member-tag-edit",
+            "group-chat-tags",
+            "group-sender-usernames",
             "group-info-rename",
             "group-info-locked",
             "group-info-saving",
@@ -12607,8 +13460,13 @@ mod tests {
             "communities-pinned",
             "communities-pinned,light",
             "community-badges",
+            "community-create",
+            "community-members",
             "community-chat",
             "community-chat,light",
+            "community-announcements",
+            "announcement-replies",
+            "announcement-replies,light",
             "chat-search",
             "chat-search-day",
             "chat-search-rtl",
@@ -12644,6 +13502,13 @@ mod tests {
             "camera,light",
             "camera-failed",
             "link-preview",
+            "social-previews",
+            "instagram-preview",
+            "instagram-post-preview",
+            "facebook-preview",
+            "article-preview",
+            "article-preview-failed",
+            "social-previews,light",
             "link-preview,light",
             "link-preview-loading",
             "mention",
@@ -12652,6 +13517,8 @@ mod tests {
             "composer-markup",
             "composer-markup-rtl",
             "composer-markup,light",
+            "composer-format",
+            "composer-format,light",
             "reply",
             "reply-text",
             "reply-photo",
@@ -12682,8 +13549,14 @@ mod tests {
             "wide",
             "rail",
             "search",
+            "search-groups",
+            "search-photos",
             "forward-portuguese",
+            "staged-photo",
             "staged",
+            "staged-video",
+            "staged-video-playing",
+            "staged-video-unplayable",
             "view-once-off",
             "view-once",
             "view-once,light",
@@ -12692,15 +13565,15 @@ mod tests {
             "attachment-draft-away",
             "attachment-draft-return",
             "crop",
-            "picture-marks",
-            "picture-marks,light",
-            "picture-pixelate",
             "compose-emoji",
             "voice",
             "voice,voice-menu",
             "recording",
             "recording-paused",
             "preview",
+            "pdf-preview",
+            "pdf-preview,pdf-find",
+            "pdf-preview,pdf-selection",
             "gifs",
             "gifs-badkey",
             "react-menu",
@@ -12737,6 +13610,7 @@ mod tests {
             "call-group",
             "call-group-active",
             "call-group-video",
+            "call-group-screen",
             "call-group-muted",
             "call-group-calling",
             "call-group-on-phone",
@@ -12746,17 +13620,22 @@ mod tests {
             "call-link-confirm-proxy",
             "calls-link",
             "call-video",
+            "call-screen",
+            "call-sharing",
             "call-video,light",
             "call-video-incoming",
             "call-video-off",
             "updates",
+            "updates-muted",
             "updates-viewer",
             "updates-picture",
             "updates-retry",
             "updates-video",
             "updates-composer",
             "updates-rtl",
+            "updates-privacy",
             "pinned",
+            "pinned-missing",
         ] {
             let mut app = self::app();
             apply_flags(&mut app, Some(page));
@@ -12946,7 +13825,7 @@ mod tests {
     }
 
     /// Lays out a few frames of a window `size` points big.
-    fn render_sized(app: &mut App, ctx: &egui::Context, size: egui::Vec2) {
+    pub(super) fn render_sized(app: &mut App, ctx: &egui::Context, size: egui::Vec2) {
         for _ in 0..4 {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -13040,6 +13919,9 @@ mod tests {
             ("info", wide),
             ("chat-search", wide),
             ("empty", wide),
+            ("pdf-preview", wide),
+            ("pdf-preview,pdf-find", wide),
+            ("pdf-preview,pdf-selection", wide),
             ("chat", narrow),
             ("info", narrow),
             ("empty", narrow),
@@ -13052,6 +13934,10 @@ mod tests {
             ("call-group-active", narrow),
             ("call-group-video", wide),
             ("call-group-video", narrow),
+            ("call-group-screen", wide),
+            ("call-screen", wide),
+            ("call-sharing", wide),
+            ("call-screen", narrow),
             ("call-group-muted", wide),
             ("call-group-calling", wide),
             ("call-group-on-phone", wide),
@@ -13077,9 +13963,6 @@ mod tests {
             ("offline,settings", wide),
             ("preview", wide),
             ("preview-group", wide),
-            ("crop", wide),
-            ("picture-marks", wide),
-            ("picture-marks", narrow),
             ("camera", wide),
             ("camera", narrow),
         ];
@@ -13147,6 +14030,62 @@ mod tests {
                 assert!(under.is_empty(), "{page} with {footprint:?}: {under:?}");
             }
         }
+    }
+
+    /// A long group member line stops at the name glass's right padding,
+    /// before Search, instead of sliding under the button.
+    #[test]
+    fn a_long_group_subtitle_keeps_the_name_glass_clear_of_search() {
+        use egui::accesskit::Role;
+        let mut app = app();
+        let group = SAMPLES[1].id.to_owned();
+        let mut participants = app
+            .chats
+            .iter()
+            .find(|chat| chat.id == group)
+            .map(|chat| chat.participants.clone())
+            .unwrap_or_default();
+        for index in 0..60 {
+            let id = format!("49175555{index:04}@s.whatsapp.net");
+            app.contacts.insert(
+                id.clone(),
+                Contact {
+                    id: id.clone(),
+                    full_name: Some(format!("Member{index:02}")),
+                    saved: true,
+                    first_name: None,
+                    push_name: None,
+                },
+            );
+            participants.push(id);
+        }
+        app.chats
+            .iter_mut()
+            .find(|chat| chat.id == group)
+            .expect("the sample group")
+            .participants = participants;
+        app.typing.clear();
+        app.settings.theme = ThemeChoice::Messages;
+        app.open_chat = Some(group);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        render_sized(&mut app, &ctx, egui::vec2(1180.0, 780.0));
+        let nodes = accessible_nodes(&mut app, &ctx, Vec::new());
+        let (_, _, search) = nodes
+            .iter()
+            .find(|(label, role, _)| label.starts_with("Search messages") && *role == Role::Button)
+            .expect("the header offers Search");
+        let pill = ctx
+            .data(|data| data.get_temp::<egui::Rect>(crate::ui::conversation::name_pill_id()))
+            .expect("the name glass");
+        // The glass around the 30-point button reaches three points further.
+        assert!(
+            pill.right() < search.x - 18.0,
+            "the name glass ends at {} and runs under Search at {}",
+            pill.right(),
+            search.x - 18.0
+        );
     }
 
     /// A header shares the caption row only at a corner it reaches: beside
@@ -13827,6 +14766,25 @@ mod tests {
         assert!(app.contact_edit.is_some(), "the name is still being edited");
     }
 
+    #[test]
+    fn media_search_can_start_with_a_click_and_no_text() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let field = ctx.read_response(egui::Id::unique("chat-search")).unwrap();
+        press_at(&mut app, &ctx, field.rect.center());
+        let photos =
+            crate::ui::focus::control(&ctx, crate::ui::focus::Stop::SearchType(1)).unwrap();
+        press_at(
+            &mut app,
+            &ctx,
+            ctx.read_response(photos).unwrap().rect.center(),
+        );
+        assert_eq!(app.search_kind, crate::model::SearchKind::Photos);
+        assert!(app.search.is_empty());
+    }
+
     /// Clicks the accessible node labelled `label` with the role `role`.
     fn press_labelled(
         app: &mut App,
@@ -13876,6 +14834,33 @@ mod tests {
             .data(|data| data.get_temp::<egui::Rect>(crate::ui::new_group::member_row_id(id)))
             .unwrap_or_else(|| panic!("{id} has no row"));
         press_at(app, ctx, rect.center());
+    }
+
+    #[test]
+    fn enter_checks_an_unsaved_number_from_new_chat_only_once() {
+        let (mut app, ctx) = new_group_dialog();
+        app.new_chat_search = "+1 (202) 555-0198".into();
+        let label = format!("Message {}", crate::util::phone("12025550198"));
+        assert!(accessible_labels(&mut app, &ctx).contains(&label));
+        for _ in 0..2 {
+            ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("new-chat-search")));
+            frame_with(
+                &mut app,
+                &ctx,
+                vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+            );
+            render(&mut app, &ctx);
+        }
+        let commands = app.backend.take_demo_commands();
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| matches!(c, crate::backend::Command::NewContact {
+            phone, full_name: None, ..
+        } if phone == "12025550198"))
+                .count(),
+            1
+        );
     }
 
     /// New chat with hundreds of contacts draws the rows near the view only,
@@ -14320,6 +15305,58 @@ mod tests {
         assert!(app.new_group.is_none());
     }
 
+    /// The new group header puts Back at the reading start and Close at the
+    /// reading end, so Arabic shows Close at the window's left rather than
+    /// beside the title.
+    #[test]
+    fn the_new_group_close_button_sits_at_the_reading_end() {
+        use crate::i18n::Locale;
+        use egui::accesskit::Role;
+        for (locale, ltr) in [(Locale::English, true), (Locale::Arabic, false)] {
+            let mut app = app();
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            app.attach(&ctx);
+            app.locale = locale;
+            apply_flags(&mut app, Some("new-chat"));
+            for _ in 0..8 {
+                render(&mut app, &ctx);
+            }
+            let new_group = crate::i18n::gettext(locale, "New group").into_owned();
+            press_labelled(&mut app, &ctx, &new_group, Role::Button);
+            for _ in 0..4 {
+                frame_with(&mut app, &ctx, Vec::new());
+            }
+            let nodes = accessible_nodes(&mut app, &ctx, Vec::new());
+            let at = |label: &str| {
+                nodes
+                    .iter()
+                    .find(|(name, _, _)| name == label)
+                    .map(|(_, _, pos)| *pos)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{locale:?}: no {label:?} in {:?}",
+                            nodes.iter().map(|(name, _, _)| name).collect::<Vec<_>>()
+                        )
+                    })
+            };
+            let back = at(crate::i18n::gettext(locale, "Back").as_ref());
+            let close = at(crate::i18n::gettext(locale, "Close").as_ref());
+            let heading = at(crate::i18n::gettext(locale, "Add group members").as_ref());
+            if ltr {
+                assert!(
+                    back.x < heading.x && heading.x < close.x,
+                    "{locale:?}: Back, title, Close read left to right"
+                );
+            } else {
+                assert!(
+                    close.x < heading.x && heading.x < back.x,
+                    "{locale:?}: Close, title, Back read left to right"
+                );
+            }
+        }
+    }
+
     /// The choosing step's search narrows the list, and checking someone
     /// clears it for the next name.
     #[test]
@@ -14567,6 +15604,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn label_shortcut_toggles_the_open_chats_labels_without_sending_the_draft() {
+        use egui::{Key, Modifiers};
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        labels_sample(&mut app);
+        let chat = app.open_chat.clone().unwrap();
+        app.composer = "unfinished".into();
+        render(&mut app, &ctx);
+        app.backend.record_demo_commands();
+        let shortcut = Modifiers::COMMAND | Modifiers::SHIFT;
+        for (down, expected_label, expected_assigned) in
+            [(false, "label-work", false), (true, "label-family", true)]
+        {
+            press_key(&mut app, &ctx, Key::T, shortcut);
+            release_key(&mut app, &ctx, Key::T);
+            assert!(egui::Popup::is_any_open(&ctx));
+            if down {
+                press_key(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE);
+            }
+            press_key(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+            release_key(&mut app, &ctx, Key::Enter);
+            assert!(!egui::Popup::is_any_open(&ctx));
+            assert!(app.backend.take_demo_commands().iter().any(|cmd| matches!(
+                cmd,
+                crate::backend::Command::ToggleChatLabel {
+                    chat: target,
+                    label,
+                    assigned,
+                } if target == &chat && label == expected_label && *assigned == expected_assigned
+            )));
+            assert_eq!(app.composer, "unfinished");
+        }
+    }
+
+    #[test]
+    fn label_shortcut_respects_escape_and_dialogs() {
+        use egui::{Key, Modifiers};
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let chat = app.open_chat.clone();
+        let shortcut = Modifiers::COMMAND | Modifiers::SHIFT;
+        press_key(&mut app, &ctx, Key::T, Modifiers::COMMAND);
+        release_key(&mut app, &ctx, Key::T);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        press_key(&mut app, &ctx, Key::T, shortcut);
+        release_key(&mut app, &ctx, Key::T);
+        assert!(egui::Popup::is_any_open(&ctx));
+        press_key(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(app.open_chat, chat);
+        press_key(&mut app, &ctx, Key::T, shortcut);
+        release_key(&mut app, &ctx, Key::T);
+        press_key(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        release_key(&mut app, &ctx, Key::Enter);
+        assert!(matches!(app.dialog, Some(Dialog::Labels)));
+        press_key(&mut app, &ctx, Key::T, shortcut);
+        release_key(&mut app, &ctx, Key::T);
+        assert!(!egui::Popup::is_any_open(&ctx));
+    }
+
     /// A starred row is dated when its message was sent, not when it was
     /// starred, as on the phone (#882).
     #[test]
@@ -14723,6 +15824,308 @@ mod tests {
         assert!(!listing.media.is_empty(), "the group's photo");
     }
 
+    #[test]
+    fn group_info_shows_member_tags_beside_their_names() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("group-info-tags"));
+        let family = SAMPLES
+            .iter()
+            .find(|sample| sample.name == "Family")
+            .unwrap()
+            .id;
+        for (group, expected, absent) in [
+            (SAMPLES[1].id, "Treasurer", "Goalkeeper"),
+            (family, "Goalkeeper", "Treasurer"),
+        ] {
+            if app.open_chat.as_deref() != Some(group) {
+                app.open_chat = Some(group.to_owned());
+                info_sample(&mut app, group, InfoView::Overview);
+            }
+            let height = if group == family { 1000.0 } else { 780.0 };
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1180.0, height));
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                nodes = accessible_nodes_in(&mut app, &ctx, screen, Vec::new());
+            }
+            let label = |text| {
+                nodes
+                    .iter()
+                    .find(|(label, role, _)| label == text && *role == egui::accesskit::Role::Label)
+            };
+            let (_, _, tag) = label(expected).expect("the member tag is visible");
+            assert!(nodes.iter().any(|(label, _, name)| {
+                label == "Jonas" && name.x < tag.x && (name.y - tag.y).abs() < 1.0
+            }));
+            assert!(label("Mira").is_some());
+            assert!(label("Group admin").is_some());
+            assert!(label(absent).is_none());
+        }
+    }
+
+    #[test]
+    fn group_info_can_set_edit_and_remove_our_own_member_tag() {
+        let mut app = app();
+        apply_flags(&mut app, Some("group-info-tags"));
+        let group = SAMPLES[1].id;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        let button = |app: &mut App, label: &str| {
+            render(app, &ctx);
+            accessible_nodes(app, &ctx, Vec::new())
+                .into_iter()
+                .find(|(name, role, _)| name == label && *role == egui::accesskit::Role::Button)
+                .unwrap_or_else(|| panic!("missing button {label}"))
+                .2
+        };
+        let click = |app: &mut App, pos| {
+            for pressed in [true, false] {
+                frame_with(
+                    app,
+                    &ctx,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        let add = button(&mut app, "Add member tag");
+        click(&mut app, add);
+        assert_eq!(
+            app.dialog,
+            Some(Dialog::EditMemberTag {
+                chat: group.into(),
+                draft: String::new()
+            })
+        );
+        render(&mut app, &ctx);
+        frame_with(&mut app, &ctx, vec![egui::Event::Text("Organiser".into())]);
+        let save = button(&mut app, "Save");
+        click(&mut app, save);
+        render(&mut app, &ctx);
+        assert_eq!(app.chat(group).unwrap().member_tag(ME), Some("Organiser"));
+        assert!(app.dialog.is_none());
+        let edit = button(&mut app, "Edit member tag");
+        click(&mut app, edit);
+        render(&mut app, &ctx);
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![
+                key(egui::Key::A, egui::Modifiers::COMMAND),
+                egui::Event::Text("Captain".into()),
+            ],
+        );
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        render(&mut app, &ctx);
+        assert_eq!(app.chat(group).unwrap().member_tag(ME), Some("Captain"));
+        assert!(app.dialog.is_none());
+        let edit = button(&mut app, "Edit member tag");
+        click(&mut app, edit);
+        let remove = button(&mut app, "Remove tag");
+        click(&mut app, remove);
+        render(&mut app, &ctx);
+        let chat = app.chat(group).unwrap();
+        assert_eq!(chat.member_tag(ME), None);
+        assert_eq!(chat.member_tag(JONAS), Some("Treasurer"));
+    }
+
+    #[test]
+    fn the_member_tag_editor_is_a_tab_stop_when_our_group_row_is_offscreen() {
+        use crate::ui::focus::{self, Stop};
+        let mut app = app();
+        apply_flags(&mut app, Some("group-info-tags"));
+        let group = SAMPLES[1].id;
+        app.chat_mut(group)
+            .unwrap()
+            .participants
+            .extend((0..20).map(|index| format!("15550100{index:02}@s.whatsapp.net")));
+        let members = app.participant_list(app.chat(group).unwrap());
+        assert!(members.len() > 20);
+        assert_eq!(members.last().map(|(id, _)| id.as_str()), Some(ME));
+
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let close = focus::control(&ctx, Stop::InfoClose).unwrap();
+        ctx.memory_mut(|memory| memory.request_focus(close));
+        let tag = Stop::InfoControl(crate::ui::info::MEMBER_TAG_STOP);
+        for _ in 0..focus::stops(&ctx).len() {
+            press_key(&mut app, &ctx, egui::Key::Tab, egui::Modifiers::NONE);
+            if focused_stop(&ctx) == Some(tag) {
+                break;
+            }
+        }
+        assert_eq!(focused_stop(&ctx), Some(tag));
+        press_key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::EditMemberTag { chat, .. }) if chat == group));
+    }
+
+    #[test]
+    fn member_tag_undo_stays_in_the_editor_that_created_it() {
+        use crate::model::Action;
+
+        let mut app = app();
+        apply_flags(&mut app, Some("group-info-tags"));
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let group = SAMPLES[1].id;
+        let family = SAMPLES
+            .iter()
+            .find(|sample| sample.name == "Family")
+            .unwrap()
+            .id;
+        let open = |app: &mut App, chat: &str, draft: &str| {
+            app.actions.push(Action::ShowDialog(Dialog::EditMemberTag {
+                chat: chat.into(),
+                draft: draft.into(),
+            }));
+            render(app, &ctx);
+            render(app, &ctx);
+        };
+        let expect_draft = |app: &App, expected: &str| {
+            assert!(
+                matches!(&app.dialog, Some(Dialog::EditMemberTag { draft, .. }) if draft == expected)
+            );
+        };
+        let undo = |app: &mut App| {
+            frame_with(app, &ctx, vec![key(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        };
+        open(&mut app, group, "Treasurer");
+        frame_with(&mut app, &ctx, vec![egui::Event::Text("!".into())]);
+        expect_draft(&app, "Treasurer!");
+        undo(&mut app);
+        expect_draft(&app, "Treasurer");
+
+        for (chat, tag) in [(family, "Goalkeeper"), (group, "Captain")] {
+            app.actions.push(Action::CloseDialog);
+            render(&mut app, &ctx);
+            open(&mut app, chat, tag);
+            undo(&mut app);
+            expect_draft(&app, tag);
+        }
+    }
+
+    #[test]
+    fn group_chat_shows_member_tags_beside_the_sender_once_per_run() {
+        use egui::accesskit::Role;
+        let _clock = crate::util::fixed_clock::set(crate::util::fixed_clock::Clock {
+            // 14:00 UTC on Wednesday 11 March 2026.
+            now: 1_773_237_600,
+            zone: jiff::tz::TimeZone::UTC,
+            twelve_hour: false,
+        });
+        for screen_width in [1180.0, 360.0] {
+            let mut app = app();
+            apply_flags(&mut app, Some("group-chat-tags"));
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            app.attach(&ctx);
+            let screen =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(screen_width, 780.0));
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                nodes = accessible_nodes_in(&mut app, &ctx, screen, Vec::new());
+            }
+            let tags: Vec<_> = nodes
+                .iter()
+                .filter(|(text, role, _)| text == "Treasurer" && *role == Role::Label)
+                .collect();
+            assert_eq!(tags.len(), 1);
+            let (_, _, tag) = tags[0];
+            assert!(nodes.iter().any(|(text, role, name)| {
+                text == "Jonas"
+                    && *role == Role::Label
+                    && name.x < tag.x
+                    && (name.y - tag.y).abs() < 1.0
+            }));
+            let tagged_rows: Vec<_> = nodes
+                .iter()
+                .filter(|(text, role, _)| {
+                    *role == Role::ListBoxOption && text.contains("Treasurer")
+                })
+                .collect();
+            assert_eq!(tagged_rows.len(), 1);
+            assert!(
+                tagged_rows[0]
+                    .0
+                    .contains("Jonas, Treasurer, I booked the hall for Friday.")
+            );
+        }
+    }
+
+    #[test]
+    fn group_messages_and_quotes_show_username_without_disclosing_the_number() {
+        use egui::accesskit::Role;
+        let _clock = crate::util::fixed_clock::set(crate::util::fixed_clock::Clock {
+            // 14:00 UTC on Wednesday 11 March 2026.
+            now: 1_773_237_600,
+            zone: jiff::tz::TimeZone::UTC,
+            twelve_hour: false,
+        });
+        for width in [1180.0, 360.0] {
+            let mut app = app();
+            apply_flags(&mut app, Some("group-sender-usernames"));
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            app.attach(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 780.0));
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                nodes = accessible_nodes_in(&mut app, &ctx, screen, Vec::new());
+            }
+            let labels = |value: &str| {
+                nodes
+                    .iter()
+                    .filter(|(text, role, _)| *role == Role::Label && text == value)
+                    .map(|(_, _, at)| *at)
+                    .collect::<Vec<_>>()
+            };
+            let username = labels("@jonas.berlin");
+            assert_eq!(username.len(), 2, "the bubble and its quote, width {width}");
+            let tag = labels("Treasurer")[0];
+            assert!(
+                labels("~Jonas")
+                    .iter()
+                    .any(|name| name.x < tag.x && (name.y - tag.y).abs() < 1.0)
+            );
+            assert!(
+                username
+                    .iter()
+                    .any(|username| tag.x < username.x && (tag.y - username.y).abs() < 1.0)
+            );
+            assert_eq!(labels("@quinn").len(), 1);
+            assert_eq!(labels("+1∙∙∙∙∙∙40").len(), 1);
+            assert!(
+                labels("@mira.private").is_empty(),
+                "saved names take precedence"
+            );
+            let hidden_numbers = ["491701111111", "12025550140"].map(crate::util::phone);
+            let number_nodes: Vec<_> = nodes
+                .iter()
+                .filter(|(text, _, _)| hidden_numbers.iter().any(|phone| text.contains(phone)))
+                .collect();
+            assert!(number_nodes.is_empty(), "{number_nodes:?}");
+            assert!(nodes.iter().any(|(text, role, _)| {
+                *role == Role::ListBoxOption
+                    && text.contains("Jonas, Treasurer, @jonas.berlin, I booked the hall")
+            }));
+        }
+    }
+
     /// The info panel's header ends where the chat header beside it ends, so
     /// their edges meet in one line (#639), in the plain themes and the
     /// vibrant ones.
@@ -14734,13 +16137,23 @@ mod tests {
             app.attach(&ctx);
             apply_flags(&mut app, Some(page));
             render(&mut app, &ctx);
+            let shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
             let chat = ctx
                 .data(|data| data.get_temp::<egui::Rect>(crate::ui::conversation::header_rect_id()))
                 .expect("the chat header");
-            let edge = ctx
-                .data(|data| data.get_temp::<f32>(crate::ui::info::header_edge_id()))
+            let info = ctx
+                .data(|data| data.get_temp::<egui::Rect>(crate::ui::info::header_rect_id()))
                 .expect("the info header");
+            let edge = info.bottom();
             assert_eq!(edge, chat.bottom(), "{page}");
+            for header in [chat, info] {
+                let divider = egui::Rect::from_x_y_ranges(header.x_range(), edge - 1.0..=edge);
+                let painted = shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Rect(shape)
+                        if shape.rect == divider && shape.fill == app.palette.outline)
+                });
+                assert_eq!(painted, !app.palette.vibrant(), "{page}: {divider:?}");
+            }
         }
     }
 
@@ -14814,11 +16227,99 @@ mod tests {
         assert_eq!(app.video_status.as_deref(), Some("status-yael"));
     }
 
-    /// A poster's row in Updates puts its picture, name and the line under
-    /// it where a chat row does, the name clear of the line under it.
+    #[test]
+    fn muted_updates_are_hidden_until_expanded() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("updates"));
+        render(&mut app, &ctx);
+        let size = (1180.0, 780.0);
+        let shapes = info_frame(&mut app, &ctx, size, Vec::new());
+        let center = |label: &str| {
+            shapes
+                .iter()
+                .find_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape
+                        && text.galley.text() == label
+                    {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| panic!("{label} is drawn"))
+        };
+        assert!(center("Recent").y < center(SAMPLES[0].name).y);
+        assert!(center(SAMPLES[0].name).y < center("Viewed").y);
+        assert!(center("Viewed").y < center(SAMPLES[5].name).y);
+        assert!(center(SAMPLES[5].name).y < center("Hidden").y);
+        let toggle = center("Show");
+        assert!(toggle.x > center("Hidden").x);
+        let visible = |index: usize| {
+            ctx.read_response(crate::ui::updates::row_id(SAMPLES[index].id))
+                .is_some()
+        };
+        assert!(!visible(2));
+        for open in [true, false] {
+            info_click(&mut app, &ctx, size, toggle);
+            assert_eq!(visible(2), open);
+            assert!(visible(0));
+            assert!(app.status_viewer.is_none());
+            assert!(
+                app.statuses
+                    .iter()
+                    .any(|post| post.id == "status-grace" && !post.viewed)
+            );
+        }
+    }
+
+    #[test]
+    fn updates_rows_split_the_ring_by_post_and_seen_state() {
+        let mut app = app();
+        let layout = crate::ui::chats::row_layout(&app.palette);
+        let diameter = layout.avatar + 8.0;
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("updates"));
+        render(&mut app, &ctx);
+        let shapes = info_frame(&mut app, &ctx, (1180.0, 780.0), Vec::new());
+        let strokes = |index: usize| {
+            let row = ctx
+                .read_response(crate::ui::updates::row_id(SAMPLES[index].id))
+                .unwrap()
+                .rect;
+            shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Path(path) if !path.closed && row.contains(path.points[0]) => {
+                        Some(path.stroke.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let seen =
+            egui::epaint::PathStroke::new(4.0 * diameter / 104.0, app.palette.status_ring(true));
+        let new =
+            egui::epaint::PathStroke::new(4.0 * diameter / 104.0, app.palette.status_ring(false));
+        assert_eq!(strokes(0), [seen.clone(), new]);
+        assert_eq!(strokes(5), vec![seen; 3]);
+        assert!(strokes(7).is_empty(), "one post keeps a continuous ring");
+        let row = ctx
+            .read_response(crate::ui::updates::row_id(SAMPLES[7].id))
+            .unwrap()
+            .rect;
+        let center = egui::pos2(row.left() + layout.avatar_center, row.center().y);
+        assert!(shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Circle(ring) if ring.center == center && ring.stroke.color == app.palette.status_ring(false)
+                && (ring.radius + ring.stroke.width - diameter / 2.0).abs() < 0.01
+        )), "a single post has the same outer diameter");
+    }
+
     #[test]
     fn updates_rows_lay_out_as_chat_rows() {
-        use crate::ui::chats::row_layout as layout;
+        let layout = crate::ui::chats::row_layout(&crate::theme::Palette::dark());
         let (ctx, drawn) = painted_texts("updates");
         let find = |text: &str| {
             drawn
@@ -14831,13 +16332,18 @@ mod tests {
             .read_response(crate::ui::updates::row_id(SAMPLES[0].id))
             .expect("Ada's row")
             .rect;
-        assert_eq!(row.height(), crate::theme::ROW_HEIGHT);
+        assert_eq!(row.height(), layout.height);
+        assert_eq!(find("Recent").left(), row.left() + 26.0);
+        assert_eq!(
+            find("Viewed").top() - find("Recent").top(),
+            72.0 + 3.0 * layout.height
+        );
         let name = find(SAMPLES[0].name);
         let line = find("2 updates · 1 new");
-        assert_eq!(name.left(), row.left() + layout::TEXT_LEFT);
-        assert_eq!(name.top(), row.top() + layout::NAME_TOP);
-        assert_eq!(line.left(), row.left() + layout::TEXT_LEFT);
-        assert_eq!(line.top(), row.top() + layout::LINE_TOP);
+        assert_eq!(name.left(), row.left() + layout.text_left);
+        assert_eq!(name.top(), row.top() + layout.name_top);
+        assert_eq!(line.left(), row.left() + layout.text_left);
+        assert_eq!(line.top(), row.top() + layout.line_top);
         assert!(name.bottom() <= line.top(), "{name:?} over {line:?}");
         assert!(line.bottom() <= row.bottom());
         // Ours come first, as "My status".
@@ -14982,6 +16488,291 @@ mod tests {
     }
 
     #[test]
+    fn announcement_replies_open_in_a_popup_and_stay_out_of_the_chat() {
+        let chat = SAMPLES[6].id;
+        let (ctx, drawn) = painted_texts("community-announcements");
+        let photo = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(
+                    crate::ui::conversation::bubble_id(chat, "meetup").with("picture"),
+                )
+            })
+            .unwrap();
+        let header = ctx
+            .data(|data| data.get_temp::<egui::Rect>(crate::ui::conversation::header_rect_id()))
+            .unwrap();
+        assert!(photo.width() > 400.0);
+        assert!((header.center().x - photo.center().x).abs() < 16.0);
+        assert!(drawn.iter().any(|(text, _)| text == "2 replies"));
+        assert!(!drawn.iter().any(|(text, _)| text.contains("HDMI adapter")));
+        let (_, popup) = painted_texts("announcement-replies");
+        assert!(popup.iter().any(|(text, _)| text.contains("HDMI adapter")));
+        assert!(
+            !popup
+                .iter()
+                .any(|(text, _)| matches!(text.as_str(), "Write a reply" | "Send"))
+        );
+
+        for has_post in [true, false] {
+            let mut app = app();
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            app.attach(&ctx);
+            apply_flags(&mut app, Some("community-announcements"));
+            if !has_post {
+                app.conversations.get_mut(chat).unwrap().messages.remove(0);
+            }
+            render(&mut app, &ctx);
+            let label = if has_post {
+                "2 replies"
+            } else {
+                "Earlier announcement · 2 replies"
+            };
+            click_review_button(&mut app, &ctx, label);
+            assert_eq!(
+                app.dialog,
+                Some(Dialog::AnnouncementReplies {
+                    chat: chat.into(),
+                    message: "meetup".into(),
+                    target_reply: None,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn tab_opens_announcement_replies_with_or_without_the_post() {
+        use crate::ui::focus::{Stop, control};
+        use egui::{Key, Modifiers};
+
+        let chat = SAMPLES[6].id;
+        for (has_post, activate) in [(true, Key::Enter), (false, Key::Space)] {
+            let mut app = app();
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            apply_flags(&mut app, Some("community-announcements"));
+            if !has_post {
+                app.conversations.get_mut(chat).unwrap().messages.remove(0);
+            }
+            render(&mut app, &ctx);
+
+            let list = control(&ctx, Stop::Messages).expect("message list");
+            ctx.memory_mut(|memory| memory.request_focus(list));
+            press_key(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+            let replies = control(&ctx, Stop::AnnouncementReplies(0)).expect("reply count");
+            assert!(ctx.memory(|memory| memory.has_focus(replies)));
+            press_key(&mut app, &ctx, activate, Modifiers::NONE);
+            assert_eq!(
+                app.dialog,
+                Some(Dialog::AnnouncementReplies {
+                    chat: chat.into(),
+                    message: "meetup".into(),
+                    target_reply: None,
+                })
+            );
+            press_key(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+            assert!(app.dialog.is_none());
+        }
+    }
+
+    #[test]
+    fn announcement_replies_cannot_start_message_selection_from_the_popup() {
+        use egui::{Event, Modifiers, PointerButton, Rect};
+
+        let mut app = app();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("announcement-replies"));
+        render(&mut app, &ctx);
+
+        let id = crate::ui::conversation::bubble_id(SAMPLES[6].id, "projector");
+        let (bubble, body) = ctx.data(|data| {
+            (
+                data.get_temp::<Rect>(id.with("rect")).unwrap(),
+                data.get_temp::<Rect>(id.with("body")).unwrap(),
+            )
+        });
+        let padding = egui::pos2(body.center().x, body.bottom().midpoint(bubble.bottom()));
+        let target = ctx
+            .read_response(id.with("body-text"))
+            .unwrap()
+            .interact_rect;
+        assert!(target.contains(padding) && !body.contains(padding));
+        for (pos, button, modifiers) in [
+            (padding, PointerButton::Primary, Modifiers::COMMAND),
+            (body.center(), PointerButton::Secondary, Modifiers::NONE),
+        ] {
+            frame_with(
+                &mut app,
+                &ctx,
+                vec![Event::PointerMoved(pos), Event::ModifiersChanged(modifiers)],
+            );
+            for pressed in [true, false] {
+                frame_with(
+                    &mut app,
+                    &ctx,
+                    vec![Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers,
+                    }],
+                );
+            }
+        }
+        assert!(app.selection.is_none());
+        assert!(egui::Popup::is_id_open(&ctx, id.with("popup")));
+        let nodes = accessible_nodes(&mut app, &ctx, Vec::new());
+        assert!(nodes.iter().any(|(label, _, _)| label == "Forward"));
+        assert!(!nodes.iter().any(|(label, _, _)| label == "Select"));
+    }
+
+    #[test]
+    fn opening_a_nested_announcement_reply_with_no_visible_posts() {
+        let chat = SAMPLES[6].id;
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("community-announcements"));
+        let messages = &mut app.conversations.get_mut(chat).unwrap().messages;
+        messages.remove(0);
+        messages[1].quoted.as_mut().unwrap().id = "projector".into();
+
+        app.actions.push(crate::model::Action::OpenMessage {
+            chat: chat.into(),
+            message: "demo".into(),
+        });
+        render(&mut app, &ctx);
+        assert_eq!(
+            app.dialog,
+            Some(Dialog::AnnouncementReplies {
+                chat: chat.into(),
+                message: "projector".into(),
+                target_reply: Some("demo".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn jumping_to_an_announcement_reply_reveals_it_in_a_long_thread() {
+        let chat = SAMPLES[6].id;
+        let mut app = app();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("community-announcements"));
+        let messages = &mut app.conversations.get_mut(chat).unwrap().messages;
+        let template = messages.last().unwrap().clone();
+        for index in 0..30 {
+            let mut reply = template.clone();
+            reply.id = format!("thread-reply-{index}");
+            reply.timestamp += index + 1;
+            messages.push(reply);
+        }
+        render(&mut app, &ctx);
+        let visible = |id: &str| {
+            let id = crate::ui::conversation::bubble_id(chat, id);
+            ctx.data(|data| {
+                let viewport = data
+                    .get_temp::<egui::Rect>(egui::Id::unique("announcement-replies-viewport"))
+                    .expect("reply viewport");
+                data.get_temp::<egui::Rect>(id.with("rect"))
+                    .is_some_and(|rect| viewport.contains(rect.center()))
+            })
+        };
+        click_review_button(&mut app, &ctx, "32 replies");
+        assert!(visible("thread-reply-29"));
+        assert!(!visible("thread-reply-12"));
+        press_key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+
+        app.actions.push(crate::model::Action::OpenMessage {
+            chat: chat.into(),
+            message: "thread-reply-12".into(),
+        });
+        render(&mut app, &ctx);
+        assert_eq!(
+            app.dialog,
+            Some(Dialog::AnnouncementReplies {
+                chat: chat.into(),
+                message: "meetup".into(),
+                target_reply: Some("thread-reply-12".into()),
+            })
+        );
+        render(&mut app, &ctx);
+        assert!(visible("thread-reply-12"));
+    }
+
+    #[test]
+    fn page_keys_scroll_when_only_earlier_announcement_replies_are_loaded() {
+        use egui::{Key, Modifiers};
+
+        let chat = SAMPLES[6].id;
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("community-announcements"));
+        let messages = &mut app.conversations.get_mut(chat).unwrap().messages;
+        let template = messages[1].clone();
+        *messages = (0..80)
+            .map(|index| {
+                let mut reply = template.clone();
+                reply.id = format!("reply-{index}");
+                reply.quoted.as_mut().unwrap().id = format!("earlier-{index}");
+                reply.timestamp += index;
+                reply
+            })
+            .collect();
+
+        app.actions.push(crate::model::Action::ScrollToBottom);
+        render(&mut app, &ctx);
+        let (bottom, viewport_height) = scroll_metrics(&ctx, chat);
+        assert!(bottom > viewport_height);
+        let list = crate::ui::conversation::messages_list_id(chat);
+        ctx.memory_mut(|memory| memory.request_focus(list));
+
+        press_key(&mut app, &ctx, Key::PageUp, Modifiers::NONE);
+        settle_key_scroll(&mut app, &ctx);
+        let (middle, _) = scroll_metrics(&ctx, chat);
+        assert!(middle > 1.0 && middle < bottom);
+        assert!(ctx.memory(|memory| memory.has_focus(list)));
+
+        press_key(&mut app, &ctx, Key::Home, Modifiers::NONE);
+        settle_key_scroll(&mut app, &ctx);
+        assert!(scroll_metrics(&ctx, chat).0 <= 1.0);
+    }
+
+    #[test]
+    fn announcement_cards_fit_a_square_photo_and_short_text() {
+        let chat = SAMPLES[6].id;
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("community-announcements"));
+        let post = &mut app.conversations.get_mut(chat).unwrap().messages[0];
+        let Content::Image { media, .. } = &mut post.content else {
+            panic!("expected the announcement photo");
+        };
+        media.path = None;
+        media.width = Some(1000);
+        media.height = Some(1000);
+        render(&mut app, &ctx);
+        let id = crate::ui::conversation::bubble_id(chat, "meetup");
+        let rect = |key| {
+            ctx.data(|data| data.get_temp::<egui::Rect>(id.with(key)))
+                .unwrap()
+        };
+        let picture = rect("picture");
+        assert!((picture.width() - picture.height()).abs() < 1.0);
+        assert!(rect("rect").width() - picture.width() <= 26.0);
+
+        app.conversations.get_mut(chat).unwrap().messages[0].content =
+            Content::text("See you Saturday");
+        render(&mut app, &ctx);
+        assert!(rect("rect").width() < 260.0);
+    }
+
+    #[test]
     fn sent_group_invite_says_it_expired_under_its_wrapped_caption() {
         let (_, drawn) = painted_texts("group-invitation");
         let rect = |needle: &str| {
@@ -15012,6 +16803,15 @@ mod tests {
             .find(|(painted, _)| painted == text)
             .unwrap_or_else(|| panic!("{text:?} is drawn"))
             .1
+    }
+
+    /// How far from the reading start of a 1180-point window `rect` begins.
+    fn from_reading_start(locale: crate::i18n::Locale, rect: egui::Rect) -> f32 {
+        if locale.rtl() {
+            1180.0 - rect.right()
+        } else {
+            rect.left()
+        }
     }
 
     /// Sending a contact names who it is beside their picture and ends with
@@ -15169,185 +16969,6 @@ mod tests {
         }
     }
 
-    /// Mirrored, the picture editor's tools start on the right and its keep
-    /// and reset buttons end on the left; turning left stays on the left.
-    #[test]
-    fn the_picture_editor_is_mirrored_for_right_to_left_languages() {
-        use crate::i18n::{Locale, gettext};
-        for locale in [Locale::English, Locale::Arabic] {
-            let (ctx, _) = painted_texts_in(locale, "picture-marks");
-            let x = |tip: &'static str| {
-                let id = crate::ui::focus::named_button(&ctx, &gettext(locale, tip))
-                    .unwrap_or_else(|| panic!("{tip} is drawn"));
-                let x = ctx.read_response(id).expect("a response").rect.center().x;
-                if locale.rtl() { 1180.0 - x } else { x }
-            };
-            let across = ["Crop", "Pen", "Pixelate", "Keep changes", "Cancel (Esc)"].map(x);
-            assert!(across.is_sorted(), "{locale:?}: {across:?}");
-            assert!(x("Undo") < x("Redo"), "{locale:?}");
-            assert_eq!(x("Turn left") < x("Turn right"), !locale.rtl());
-        }
-    }
-
-    /// Mirrored, a forward recipient's name starts beside its picture on the
-    /// right.
-    #[test]
-    fn forward_recipients_are_mirrored_for_right_to_left_languages() {
-        use crate::i18n::Locale;
-        for locale in [Locale::English, Locale::Arabic] {
-            let (ctx, drawn) = painted_texts_in(locale, "forward");
-            let row = ctx
-                .data(|data| {
-                    let id = egui::Id::unique(("forward-recipient", SAMPLES[0].id));
-                    data.get_temp::<egui::Rect>(id)
-                })
-                .expect("a recipient's row");
-            // The chat list behind the dialog draws the name too.
-            let name = drawn
-                .iter()
-                .find(|(text, rect)| text == SAMPLES[0].name && row.contains_rect(*rect))
-                .expect("the recipient's name")
-                .1;
-            let start = if locale.rtl() {
-                row.right() - name.right()
-            } else {
-                name.left() - row.left()
-            };
-            assert!(
-                (start - 50.0).abs() < 1.0,
-                "{locale:?}: {name:?} in {row:?}"
-            );
-        }
-    }
-
-    /// Mirrored, the shortcuts' keys stay clear of the scroll bar.
-    #[test]
-    fn mirrored_shortcuts_are_clear_of_the_scroll_bar() {
-        use crate::i18n::{Locale, gettext};
-        let (_, drawn) = painted_texts_in(Locale::Arabic, "shortcuts");
-        let title = painted_rect(&drawn, &gettext(Locale::Arabic, "Keyboard shortcuts"));
-        let keys = painted_rect(&drawn, &crate::ui::keys::label("Ctrl+N"));
-        assert!(keys.right() <= title.right() - 8.0, "{keys:?} {title:?}");
-    }
-
-    /// How far from the reading start of a 1180-point window `rect` begins.
-    fn from_reading_start(locale: crate::i18n::Locale, rect: egui::Rect) -> f32 {
-        if locale.rtl() {
-            1180.0 - rect.right()
-        } else {
-            rect.left()
-        }
-    }
-
-    /// The dots of someone typing hug the side received messages are on, in a
-    /// bubble no wider than they need.
-    #[test]
-    fn the_typing_bubble_is_on_the_received_side() {
-        use crate::i18n::Locale;
-        let chat = SAMPLES[1].id;
-        let bubble = |locale| {
-            let mut app = app();
-            let ctx = egui::Context::default();
-            app.attach(&ctx);
-            apply_flags(&mut app, Some("group-info"));
-            app.locale = locale;
-            render(&mut app, &ctx);
-            render(&mut app, &ctx);
-            let id = crate::ui::conversation::typing_bubble_id(chat);
-            ctx.data(|data| data.get_temp::<egui::Rect>(id))
-                .expect("the typing bubble")
-        };
-        let english = bubble(Locale::English);
-        let arabic = bubble(Locale::Arabic);
-        assert!((arabic.width() - english.width()).abs() < 1.0, "{arabic:?}");
-        let (start, end) = (
-            from_reading_start(Locale::English, english),
-            from_reading_start(Locale::Arabic, arabic),
-        );
-        assert!((start - end).abs() < 2.0, "{english:?} {arabic:?}");
-    }
-
-    /// The recording strip, the running call's strip, the notices and the
-    /// linking steps each start on the side the interface reads from.
-    #[test]
-    fn strips_and_steps_start_on_the_reading_side() {
-        use crate::i18n::{Locale, gettext};
-        for locale in [Locale::English, Locale::Arabic, Locale::Hebrew] {
-            let (ctx, _) = painted_texts_in(locale, "recording");
-            let x = |tip: &'static str| {
-                let id = crate::ui::focus::named_button(&ctx, &gettext(locale, tip))
-                    .unwrap_or_else(|| panic!("{tip} is drawn"));
-                from_reading_start(locale, ctx.read_response(id).expect("a response").rect)
-            };
-            assert!(x("Discard") < x("Send"), "{locale:?} recording");
-
-            let (_, drawn) = painted_texts_in(locale, "call-strip");
-            let button = painted_rect(&drawn, &gettext(locale, "Return to the call"));
-            let name = drawn
-                .iter()
-                .find(|(text, rect)| {
-                    text == SAMPLES[0].name && rect.y_range().contains(button.center().y)
-                })
-                .expect("the strip's name")
-                .1;
-            assert!(
-                from_reading_start(locale, name) < from_reading_start(locale, button),
-                "{locale:?} call strip"
-            );
-
-            let (_, drawn) = painted_texts_in(locale, "toasts");
-            let toast = painted_rect(&drawn, "History loaded");
-            assert!(
-                from_reading_start(locale, toast) > 590.0,
-                "{locale:?}: {toast:?}"
-            );
-
-            let (_, drawn) = painted_texts_in(locale, "login");
-            let step = painted_rect(&drawn, &gettext(locale, "Open WhatsApp on your phone"));
-            let number = painted_rect(&drawn, "1.");
-            assert!(
-                from_reading_start(locale, number) < from_reading_start(locale, step),
-                "{locale:?}: {number:?} {step:?}"
-            );
-        }
-    }
-
-    /// The reaction list's chips start on the reading side and each row's
-    /// emoji ends on the other; the calendar's weeks run the same way, and the
-    /// emoji picker's headings line up with its search field's hint.
-    #[test]
-    fn popups_read_in_the_interface_direction() {
-        use crate::i18n::{Locale, gettext};
-        for locale in [Locale::English, Locale::Arabic] {
-            let (ctx, _) = painted_texts_in(locale, "reaction-list");
-            let chat = SAMPLES[1].id;
-            let chip = |emoji| {
-                let id = crate::ui::conversation::reaction_chip_id(chat, "group-photo", emoji);
-                from_reading_start(locale, ctx.read_response(id).expect("a chip").rect)
-            };
-            assert!(chip("🔥") < chip("🏆"), "{locale:?}");
-            let id = crate::ui::conversation::reaction_list_emoji_id(chat, "group-photo");
-            let emoji = ctx
-                .data(|data| data.get_temp::<Vec<egui::Rect>>(id))
-                .expect("the rows' emoji");
-            assert!(from_reading_start(locale, emoji[0]) > chip("🔥") + 150.0);
-
-            let (_, drawn) = painted_texts_in(locale, "chat-search-day");
-            let headings = crate::util::weekday_headings(locale);
-            let day = |at: usize| from_reading_start(locale, painted_rect(&drawn, &headings[at]));
-            assert!(day(0) < day(2), "{locale:?} calendar");
-
-            let (_, drawn) = painted_texts_in(locale, "picker");
-            let heading = painted_rect(&drawn, &gettext(locale, "Smileys & Emotion"));
-            let hint = painted_rect(&drawn, &gettext(locale, "Search emoji"));
-            let apart = from_reading_start(locale, hint) - from_reading_start(locale, heading);
-            assert!(
-                (0.0..60.0).contains(&apart),
-                "{locale:?}: {heading:?} {hint:?}"
-            );
-        }
-    }
-
     /// The community overview's header is the chat header's height, and its
     /// contents keep the same room on the left and the right.
     #[test]
@@ -15384,7 +17005,7 @@ mod tests {
     /// line under it at the chat row's places, the name clear of the line.
     #[test]
     fn community_rows_lay_out_as_chat_rows() {
-        use crate::ui::chats::row_layout as layout;
+        let layout = crate::ui::chats::row_layout(&crate::theme::Palette::dark());
         let (ctx, drawn) = painted_texts("communities-list");
         let find = |text: &str| {
             drawn
@@ -15400,16 +17021,16 @@ mod tests {
         assert_eq!(row.height(), crate::theme::ROW_HEIGHT);
         let name = find("Berlin Tech Community");
         let line = find("3 groups · 84 members");
-        assert_eq!(name.left(), row.left() + layout::TEXT_LEFT);
-        assert_eq!(name.top(), row.top() + layout::NAME_TOP);
-        assert_eq!(line.left(), row.left() + layout::TEXT_LEFT);
-        assert_eq!(line.top(), row.top() + layout::LINE_TOP);
+        assert_eq!(name.left(), row.left() + layout.text_left);
+        assert_eq!(name.top(), row.top() + layout.name_top);
+        assert_eq!(line.left(), row.left() + layout.text_left);
+        assert_eq!(line.top(), row.top() + layout.line_top);
         assert!(name.bottom() <= line.top(), "{name:?} over {line:?}");
         // Announcements and the joined group follow, a row each.
         let announcements = find("Announcements");
         assert_eq!(
             announcements.top(),
-            row.top() + crate::theme::ROW_HEIGHT + layout::NAME_TOP
+            row.top() + crate::theme::ROW_HEIGHT + layout.name_top
         );
     }
 
@@ -15417,7 +17038,7 @@ mod tests {
     /// badge on the name line, clear of the name and the time.
     #[test]
     fn a_community_badge_keeps_the_chat_row_whole() {
-        use crate::ui::chats::row_layout as layout;
+        let layout = crate::ui::chats::row_layout(&crate::theme::Palette::dark());
         let (ctx, drawn) = painted_texts("community-badges");
         let row = ctx
             .data(|data| data.get_temp::<egui::Rect>(crate::ui::chats::chat_row_id(SAMPLES[1].id)))
@@ -15433,9 +17054,9 @@ mod tests {
         };
         let name = in_row(SAMPLES[1].name);
         let badge = in_row("Berlin Tech Community");
-        assert_eq!(name.top(), row.top() + layout::NAME_TOP);
+        assert_eq!(name.top(), row.top() + layout.name_top);
         assert!(name.right() < badge.left(), "{name:?} runs into {badge:?}");
-        assert!(badge.bottom() <= row.top() + layout::LINE_TOP);
+        assert!(badge.bottom() <= row.top() + layout.line_top);
     }
 
     /// On the Messages theme, a name cut short beside the header's buttons
@@ -16914,7 +18535,8 @@ mod tests {
                         voice_note: note,
                         waveform: demo_waveform(),
                     },
-                )];
+                )]
+                .into();
                 render(&mut app, &ctx);
                 let rect = ctx
                     .data(|data| {
@@ -16988,7 +18610,7 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        app.conversations.get_mut(&chat).unwrap().messages = messages;
+        app.conversations.get_mut(&chat).unwrap().messages = messages.into();
         app.actions
             .push(crate::model::Action::OpenChat(chat.clone()));
         for _ in 0..3 {
@@ -17056,7 +18678,8 @@ mod tests {
                         preview: None,
                     },
                 ),
-            ];
+            ]
+            .into();
             render_sized(&mut app, &ctx, egui::vec2(660.0, 800.0));
             let viewport = app
                 .selection_view
@@ -17113,7 +18736,7 @@ mod tests {
             },
         );
         clip.thumbnail = Some(poster);
-        app.conversations.get_mut(&chat).unwrap().messages = vec![clip];
+        app.conversations.get_mut(&chat).unwrap().messages = vec![clip].into();
         let bubble = crate::ui::conversation::bubble_id(&chat, "tall-video").with("rect");
         // A picture paints as a rectangle filled with its texture. The
         // poster is the one painted inside the bubble with only part of its
@@ -17174,7 +18797,8 @@ mod tests {
                     media: picture,
                     motion: None,
                 },
-            )];
+            )]
+            .into();
             render(&mut app, &ctx);
             let shapes = frame_sized(&mut app, &ctx, 780.0, vec![]);
             let rect = ctx
@@ -17225,7 +18849,8 @@ mod tests {
                 voice_note: true,
                 waveform: demo_waveform(),
             },
-        )];
+        )]
+        .into();
         render(&mut app, &ctx);
         let click = |app: &mut App, id: egui::Id, button: egui::PointerButton| {
             let pos = ctx
@@ -17250,6 +18875,35 @@ mod tests {
             assert_eq!(app.player.speed(), expected);
             assert_eq!(app.settings.voice_speed, expected);
         }
+        let controls =
+            crate::ui::conversation::bubble_id(&chat, "voice-speed").with("audio-controls");
+        click(&mut app, chip, egui::PointerButton::Primary);
+        click(&mut app, controls, egui::PointerButton::Primary);
+        for key in ["auto", "noise", "filter"] {
+            click(&mut app, controls.with(key), egui::PointerButton::Primary);
+        }
+        let effects = app.player.enhancements("voice-speed");
+        assert!(effects.auto_boost && effects.high_pass && effects.suppress_noise);
+        assert_eq!(app.player.enhancements("another"), Default::default());
+        click(
+            &mut app,
+            controls.with("reset"),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(app.player.enhancements("voice-speed"), Default::default());
+        assert_eq!(app.player.speed(), 1.5);
+        // Reset is a menu action, so it dismisses the popup.
+        assert!(!egui::Popup::is_id_open(&ctx, controls.with("popup")));
+        click(&mut app, controls, egui::PointerButton::Primary);
+        app.backend.record_demo_commands();
+        click(
+            &mut app,
+            controls.with("download"),
+            egui::PointerButton::Primary,
+        );
+        assert!(app.backend.take_demo_commands().iter().any(|command| matches!(
+            command, crate::backend::Command::SaveAttachmentAs { source, .. } if source == std::path::Path::new("demo/voice.ogg")
+        )));
         // Right-clicking it opens the message menu, which lists every speed.
         for option in crate::audio::SPEEDS.into_iter().rev() {
             click(&mut app, chip, egui::PointerButton::Secondary);
@@ -17285,7 +18939,8 @@ mod tests {
                 voice_note: true,
                 waveform: demo_waveform(),
             },
-        )];
+        )]
+        .into();
         render(&mut app, &ctx);
         let click = |app: &mut App, id: egui::Id, button: egui::PointerButton| {
             let pos = ctx
@@ -17512,6 +19167,151 @@ mod tests {
         assert!(gate.is_cancelled(), "the X stops it");
     }
 
+    /// Mirrored, the shortcuts' keys stay clear of the scroll bar.
+    #[test]
+    fn mirrored_shortcuts_are_clear_of_the_scroll_bar() {
+        use crate::i18n::{Locale, gettext};
+        let (_, drawn) = painted_texts_in(Locale::Arabic, "shortcuts");
+        let title = painted_rect(&drawn, &gettext(Locale::Arabic, "Keyboard shortcuts"));
+        let keys = painted_rect(&drawn, &crate::ui::keys::label("Ctrl+N"));
+        assert!(keys.right() <= title.right() - 8.0, "{keys:?} {title:?}");
+    }
+
+    /// The dots of someone typing hug the side received messages are on, in a
+    /// bubble no wider than they need.
+    #[test]
+    fn the_typing_bubble_is_on_the_received_side() {
+        use crate::i18n::Locale;
+        let chat = SAMPLES[1].id;
+        let bubble = |locale| {
+            let mut app = app();
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            apply_flags(&mut app, Some("group-info"));
+            app.locale = locale;
+            render(&mut app, &ctx);
+            render(&mut app, &ctx);
+            let id = crate::ui::conversation::typing_bubble_id(chat);
+            ctx.data(|data| data.get_temp::<egui::Rect>(id))
+                .expect("the typing bubble")
+        };
+        let english = bubble(Locale::English);
+        let arabic = bubble(Locale::Arabic);
+        assert!((arabic.width() - english.width()).abs() < 1.0, "{arabic:?}");
+        let (start, end) = (
+            from_reading_start(Locale::English, english),
+            from_reading_start(Locale::Arabic, arabic),
+        );
+        assert!((start - end).abs() < 2.0, "{english:?} {arabic:?}");
+    }
+
+    /// The recording strip, the running call's strip, the notices and the
+    /// linking steps each start on the side the interface reads from.
+    #[test]
+    fn strips_and_steps_start_on_the_reading_side() {
+        use crate::i18n::{Locale, gettext};
+        for locale in [Locale::English, Locale::Arabic, Locale::Hebrew] {
+            let (ctx, _) = painted_texts_in(locale, "recording");
+            let x = |tip: &'static str| {
+                let id = crate::ui::focus::named_button(&ctx, &gettext(locale, tip))
+                    .unwrap_or_else(|| panic!("{tip} is drawn"));
+                from_reading_start(locale, ctx.read_response(id).expect("a response").rect)
+            };
+            assert!(x("Discard") < x("Send"), "{locale:?} recording");
+
+            let (_, drawn) = painted_texts_in(locale, "call-strip");
+            let button = painted_rect(&drawn, &gettext(locale, "Return to the call"));
+            let name = drawn
+                .iter()
+                .find(|(text, rect)| {
+                    text == SAMPLES[0].name && rect.y_range().contains(button.center().y)
+                })
+                .expect("the strip's name")
+                .1;
+            assert!(
+                from_reading_start(locale, name) < from_reading_start(locale, button),
+                "{locale:?} call strip"
+            );
+
+            let (_, drawn) = painted_texts_in(locale, "toasts");
+            let toast = painted_rect(&drawn, "History loaded");
+            assert!(
+                from_reading_start(locale, toast) > 590.0,
+                "{locale:?}: {toast:?}"
+            );
+
+            let (_, drawn) = painted_texts_in(locale, "login");
+            let step = painted_rect(&drawn, &gettext(locale, "Open WhatsApp on your phone"));
+            let number = painted_rect(&drawn, "1.");
+            assert!(
+                from_reading_start(locale, number) < from_reading_start(locale, step),
+                "{locale:?}: {number:?} {step:?}"
+            );
+        }
+    }
+
+    /// The reaction list's chips start on the reading side and each row's
+    /// emoji ends on the other; the calendar's weeks run the same way, and the
+    /// emoji picker's headings line up with its search field's hint.
+    #[test]
+    fn popups_read_in_the_interface_direction() {
+        use crate::i18n::{Locale, gettext};
+        for locale in [Locale::English, Locale::Arabic] {
+            let (ctx, _) = painted_texts_in(locale, "reaction-list");
+            let chat = SAMPLES[1].id;
+            let chip = |emoji| {
+                let id = crate::ui::conversation::reaction_chip_id(chat, "group-photo", emoji);
+                from_reading_start(locale, ctx.read_response(id).expect("a chip").rect)
+            };
+            assert!(chip("🔥") < chip("🏆"), "{locale:?}");
+            let id = crate::ui::conversation::reaction_list_emoji_id(chat, "group-photo");
+            let emoji = ctx
+                .data(|data| data.get_temp::<Vec<egui::Rect>>(id))
+                .expect("the rows' emoji");
+            assert!(from_reading_start(locale, emoji[0]) > chip("🔥") + 150.0);
+
+            let (_, drawn) = painted_texts_in(locale, "chat-search-day");
+            let headings = crate::util::weekday_headings(locale);
+            let day = |at: usize| from_reading_start(locale, painted_rect(&drawn, &headings[at]));
+            assert!(day(0) < day(2), "{locale:?} calendar");
+
+            let (_, drawn) = painted_texts_in(locale, "picker");
+            let heading = painted_rect(&drawn, &gettext(locale, "Smileys & Emotion"));
+            let hint = painted_rect(&drawn, &gettext(locale, "Search emoji"));
+            let apart = from_reading_start(locale, hint) - from_reading_start(locale, heading);
+            assert!(
+                (0.0..60.0).contains(&apart),
+                "{locale:?}: {heading:?} {hint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_picker_clears_the_composer_in_a_short_window() {
+        for page in [
+            "reply,picker",
+            "reply,gifs",
+            "reply,stickers",
+            "gifs-badkey",
+        ] {
+            let mut app = app();
+            apply_flags(&mut app, Some(page));
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            render_sized(&mut app, &ctx, egui::vec2(750.0, 300.0));
+            let picker = ctx
+                .memory(|m| m.area_rect(crate::ui::picker::area_id()))
+                .unwrap_or_else(|| panic!("picker missing on {page}"));
+            let composer = ctx
+                .data(|d| d.get_temp::<egui::Rect>(crate::ui::composer_rect_id()))
+                .unwrap();
+            assert!(
+                picker.top() >= 0.0 && picker.bottom() < composer.top(),
+                "{page} {picker:?} overlaps {composer:?}"
+            );
+        }
+    }
+
     #[test]
     fn enter_sends_and_shift_enter_breaks_the_line() {
         let mut app = app();
@@ -17534,6 +19334,42 @@ mod tests {
             vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
         );
         assert_eq!(app.composer, "", "Enter sends");
+    }
+
+    #[test]
+    fn capitalize_messages_switch_applies_to_the_next_send() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        for (enabled, expected) in [(true, "¿Hola Ana?"), (false, "¿hola Ana?")] {
+            apply_flags(&mut app, Some("settings-search=capitalize"));
+            render(&mut app, &ctx);
+            press_labelled(
+                &mut app,
+                &ctx,
+                "Capitalize messages",
+                egui::accesskit::Role::CheckBox,
+            );
+            assert_eq!(app.settings.capitalize_messages, enabled);
+
+            app.page = Page::Chats;
+            app.focus_composer = true;
+            render(&mut app, &ctx);
+            frame_with(&mut app, &ctx, vec![egui::Event::Text("¿hola Ana?".into())]);
+            assert_eq!(app.composer, "¿hola Ana?");
+            frame_with(
+                &mut app,
+                &ctx,
+                vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+            );
+            crate::demo::tour::respond(&mut app);
+            let chat = app.open_chat.as_ref().unwrap();
+            let sent = app.conversations[chat].messages.last().unwrap();
+            assert!(
+                matches!(&sent.content, crate::model::Content::Text { text, .. } if text == expected)
+            );
+        }
     }
 
     #[test]
@@ -17562,6 +19398,36 @@ mod tests {
             vec![key(egui::Key::Insert, egui::Modifiers::NONE)],
         );
         assert_eq!(app.composer, "ñandú ✓", "Insert alone inserts nothing");
+    }
+
+    #[test]
+    fn ctrl_shift_v_pastes_text_and_ignores_a_picture() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        app.focus_composer = true;
+        render(&mut app, &ctx);
+        fixture_clipboard_picture(&ctx);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::unique("fixture-clipboard-text"),
+                "a\tb\r\nc\td".to_owned(),
+            );
+        });
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![key(
+                egui::Key::V,
+                egui::Modifiers::CTRL | egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            )],
+        );
+        assert_eq!(app.composer, "a\tb\nc\td");
+        assert!(app.pending.is_empty(), "plain-text paste stages no picture");
+        assert!(
+            fixture_picture_waiting(&ctx),
+            "plain-text paste never reads the picture"
+        );
     }
 
     #[test]
@@ -18144,52 +20010,6 @@ mod tests {
         render(app, ctx);
     }
 
-    #[test]
-    fn clear_call_log_button_confirms_before_changing_the_calls_list() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        ctx.enable_accesskit();
-        app.attach(&ctx);
-        apply_flags(&mut app, Some("calls"));
-        app.backend.record_demo_commands();
-
-        let open_dialog = |app: &mut App| {
-            click_review_button(app, &ctx, "Clear call history");
-            assert!(matches!(
-                app.dialog,
-                Some(crate::model::Dialog::ConfirmClearCallLog(_))
-            ));
-            assert!(
-                !app.backend
-                    .take_demo_commands()
-                    .iter()
-                    .any(|command| matches!(command, crate::backend::Command::ClearCallLog { .. }))
-            );
-        };
-
-        open_dialog(&mut app);
-        click_review_button(&mut app, &ctx, "Cancel");
-        assert!(app.dialog.is_none() && !app.call_log.is_empty());
-        assert!(
-            !app.backend
-                .take_demo_commands()
-                .iter()
-                .any(|command| matches!(command, crate::backend::Command::ClearCallLog { .. }))
-        );
-
-        open_dialog(&mut app);
-        click_review_button(&mut app, &ctx, "Clear");
-        assert!(app.dialog.is_none());
-        assert_eq!(
-            app.backend
-                .take_demo_commands()
-                .iter()
-                .filter(|command| matches!(command, crate::backend::Command::ClearCallLog { .. }))
-                .count(),
-            1
-        );
-    }
-
     /// File selection keeps cropping bound to the chosen photo; cancellation keeps the draft.
     #[test]
     fn attachment_review_switches_files_and_keeps_the_draft_on_discard() {
@@ -18345,15 +20165,17 @@ mod tests {
             width,
             height,
             rgba,
+            side,
         } = command
         else {
             unreachable!()
         };
-        app.pending[0].preview =
-            std::thread::spawn(move || crate::backend::picture_edit::preview(width, height, &rgba))
-                .join()
-                .unwrap()
-                .map(std::sync::Arc::new);
+        app.pending[0].preview = std::thread::spawn(move || {
+            crate::backend::picture_edit::preview(width, height, &rgba, side)
+        })
+        .join()
+        .unwrap()
+        .map(std::sync::Arc::new);
         assert_eq!(app.pending[0].id, target);
         render(&mut app, &ctx);
         let crate::app::Pending::Picture {
@@ -18363,7 +20185,7 @@ mod tests {
         else {
             panic!("uploaded bounded preview")
         };
-        assert_eq!(texture.resolution(), [1024, 512]);
+        assert_eq!(texture.resolution(), [2048, 1024]);
         let new_ctx = egui::Context::default();
         app.attach(&new_ctx);
         render(&mut app, &new_ctx);
@@ -18374,8 +20196,114 @@ mod tests {
         else {
             panic!("preview reuploaded to the new window")
         };
-        assert_eq!(texture.resolution(), [1024, 512]);
+        assert_eq!(texture.resolution(), [2048, 1024]);
         assert!(new_ctx.tex_manager().read().meta(texture.id()).is_some());
+    }
+
+    #[test]
+    fn pdf_wheel_scrolls_to_the_next_page() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("pdf-preview"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.pdf_preview.as_ref().unwrap().page_count() != 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PDF metadata did not load"
+            );
+            render(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(app.pdf_preview.as_ref().unwrap().page(), 0);
+        for _ in 0..8 {
+            frame_sized(
+                &mut app,
+                &ctx,
+                780.0,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(590.0, 390.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, -12.0),
+                        modifiers: egui::Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.pdf_preview.as_ref().unwrap().page(), 1);
+    }
+
+    #[test]
+    fn a_seeded_pdf_selection_survives_the_worker_text_batches() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("pdf-preview,pdf-selection"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.pdf_preview.as_ref().unwrap().index_complete() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PDF indexing did not finish"
+            );
+            render(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        render(&mut app, &ctx);
+        assert!(
+            app.pdf_preview
+                .as_ref()
+                .unwrap()
+                .selection_text()
+                .is_some_and(|text| !text.is_empty()),
+            "the final text batch cleared the seeded selection"
+        );
+    }
+
+    #[test]
+    fn pdf_copy_is_not_rewritten_as_a_chat_transcript() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("pdf-preview"));
+        render(&mut app, &ctx);
+        assert!(app.pdf_preview.is_some());
+        assert!(
+            app.copy_rows.lock().unwrap().is_empty(),
+            "the modal keeps drawn chat bodies out of the copy annotator"
+        );
+        app.actions.push(crate::model::Action::ClosePdfPreview);
+        render(&mut app, &ctx);
+        assert!(
+            !app.copy_rows.lock().unwrap().is_empty(),
+            "the transcript returns when the modal closes"
+        );
+    }
+
+    /// A HEIC photo is drawn from the backend's preview, again in a new window.
+    #[test]
+    fn attachment_review_draws_a_heic_photo_from_its_preview() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("staged"));
+        app.pending.clear();
+        app.stage(crate::app::Pending::File("/fixture/photo.heic".into()));
+        render(&mut app, &ctx);
+        assert!(
+            app.pending[0].texture.is_none(),
+            "shown as a file until then"
+        );
+        app.pending[0].preview = Some(std::sync::Arc::new(egui::ColorImage::example()));
+        for ctx in [ctx, egui::Context::default()] {
+            app.attach(&ctx);
+            assert!(app.pending[0].texture.is_none());
+            render(&mut app, &ctx);
+            let texture = app.pending[0].texture.as_ref().expect("uploaded");
+            assert!(ctx.tex_manager().read().meta(texture.id()).is_some());
+        }
     }
 
     /// Tab reaches review controls and Space activates the focused close button.
@@ -18448,6 +20376,177 @@ mod tests {
         );
         assert!(app.pending.is_empty());
         assert!(app.composer.is_empty());
+    }
+
+    /// A staged MP4 shows its still large, plays in place from the file as
+    /// picked, and stops as soon as it is not the file under review.
+    #[test]
+    fn attachment_review_previews_and_plays_a_staged_video() {
+        use crate::backend::Command;
+        use crate::ui::attachment_preview::video_key;
+        let mut app = app();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("staged-video"));
+        app.backend.record_demo_commands();
+        // The still is read on a thread of its own, as the worker reads it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.pending[0].video.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the staged video's still arrives"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            render(&mut app, &ctx);
+        }
+        let clip = app.pending[0].id;
+        let [path, photo] = [0, 1].map(|index| match &app.pending[index].item {
+            crate::app::Pending::File(path) => path.clone(),
+            _ => unreachable!(),
+        });
+        let length = app.pending[0].video.as_ref().unwrap().length.unwrap();
+        assert_eq!(
+            length.as_secs_f32().round() as u32,
+            stock::CLIP_SECONDS,
+            "the review knows how long it plays"
+        );
+        let shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        assert!(
+            picture_rect(&shapes).area() > 100_000.0,
+            "the still fills the review"
+        );
+        click_review_button(&mut app, &ctx, "Play");
+        assert_eq!(app.video.message(), Some(video_key(clip).as_str()));
+        // A paused clip keeps every control available without hovering.
+        app.video.pause();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        use crate::ui::focus::{self, Stop};
+        while focus::control(&ctx, Stop::ReviewSeek).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "video controls appear"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            render(&mut app, &ctx);
+        }
+        // A narrow poster must not squeeze the controls down to its width.
+        let video = app.pending[0].video.as_mut().unwrap();
+        let original = video.texture.replace(ctx.load_texture(
+            "portrait",
+            egui::ColorImage::filled([48, 192], egui::Color32::BLACK),
+            egui::TextureOptions::LINEAR,
+        ));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let nodes = accessible_nodes_in(&mut app, &ctx, screen, Vec::new());
+        use egui::accesskit::Role;
+        assert!(
+            nodes
+                .iter()
+                .any(|(label, role, _)| *role == Role::Slider && label.starts_with("Seek video, ")),
+            "{nodes:?}"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|(label, role, _)| *role == Role::Button && label == "Playback speed 1x")
+        );
+        assert!(focus::control(&ctx, Stop::ReviewSeek).is_some());
+        app.pending[0].video.as_mut().unwrap().texture = original;
+        render(&mut app, &ctx);
+        let play = focus::control(&ctx, Stop::ReviewPlay).unwrap();
+        ctx.memory_mut(|memory| memory.request_focus(play));
+        for stop in [Stop::ReviewSeek, Stop::ReviewSpeed, Stop::ReviewSound] {
+            frame_sized(
+                &mut app,
+                &ctx,
+                780.0,
+                vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+            );
+            assert!(focus::focused(&ctx, stop), "Tab reaches {stop:?}");
+        }
+        let muted = app.video.muted();
+        frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+        );
+        assert_ne!(app.video.muted(), muted);
+        let photo = photo.file_name().unwrap().to_string_lossy().into_owned();
+        click_review_button(&mut app, &ctx, &format!("Attachment 2: {photo}"));
+        assert_eq!(app.video.message(), None, "picking another file stops it");
+        click_review_button(&mut app, &ctx, "Attachment 1: Launch rehearsal.mp4");
+        click_review_button(&mut app, &ctx, "Play");
+        assert_eq!(app.video.message(), Some(video_key(clip).as_str()));
+        app.backend.take_demo_commands();
+        click_review_button(&mut app, &ctx, "Send");
+        assert_eq!(app.video.message(), None, "sending stops it");
+        let commands = app.backend.take_demo_commands();
+        use sha2::{Digest, Sha256};
+        let expected: [u8; 32] = Sha256::digest(std::fs::read(&path).unwrap()).into();
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                Command::SendFiles { paths, reviews, documents: false, .. }
+                    if paths.first() == Some(&path) && reviews.get(&0) == Some(&expected)
+            )),
+            "the first video carries the digest of the reviewed clip"
+        );
+        apply_flags(&mut app, Some("staged-video"));
+        render(&mut app, &ctx);
+        let clip = app.pending[0].id;
+        app.actions.push(crate::model::Action::PlayVideo {
+            message: video_key(clip),
+            path: path.clone(),
+        });
+        render(&mut app, &ctx);
+        assert_eq!(app.video.message(), Some(video_key(clip).as_str()));
+        app.actions.push(crate::model::Action::RemovePending(0));
+        render(&mut app, &ctx);
+        assert_eq!(app.video.message(), None, "removing it stops it");
+        app.actions.push(crate::model::Action::ClearPending);
+        render(&mut app, &ctx);
+        let clip = app.stage(crate::app::Pending::File(path.clone()));
+        app.actions.push(crate::model::Action::PlayVideo {
+            message: video_key(clip),
+            path,
+        });
+        render(&mut app, &ctx);
+        assert_eq!(app.video.message(), Some(video_key(clip).as_str()));
+        app.actions.push(crate::model::Action::ClearPending);
+        render(&mut app, &ctx);
+        assert_eq!(app.video.message(), None, "discarding stops it");
+    }
+
+    /// A staged MP4 the review cannot show, such as another codec or a file
+    /// it cannot read, still goes as a video and opens in the system's player.
+    #[test]
+    fn attachment_review_offers_the_system_player_for_a_video_it_cannot_show() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        let unreadable = app.dirs.media_cache_dir().join("Not really a video.mp4");
+        app.stage(crate::app::Pending::File(unreadable));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.pending[0].video.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the answer that there is no still arrives"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            render(&mut app, &ctx);
+        }
+        let labels = accessible_labels(&mut app, &ctx);
+        assert!(
+            labels.iter().any(|label| label == "Open file"),
+            "it can be checked in the system's player: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|label| label == "Play"),
+            "nothing here could play it"
+        );
     }
 
     #[test]
@@ -18697,7 +20796,11 @@ mod tests {
             let ctx = egui::Context::default();
             app.attach(&ctx);
             render(&mut app, &ctx);
-            assert!(control(&ctx, Stop::ViewOnce).is_none(), "{kind}");
+            assert_eq!(
+                control(&ctx, Stop::ViewOnce).is_some(),
+                kind == "video",
+                "{kind}"
+            );
         }
     }
 
@@ -18846,6 +20949,52 @@ mod tests {
         }
         render(&mut app, &ctx);
         assert_eq!(app.reply_to.as_deref(), Some("album-2"));
+    }
+
+    #[test]
+    fn clear_call_log_button_confirms_before_changing_the_calls_list() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("calls"));
+        app.backend.record_demo_commands();
+
+        let open_dialog = |app: &mut App| {
+            click_review_button(app, &ctx, "Clear call history");
+            assert!(matches!(
+                app.dialog,
+                Some(crate::model::Dialog::ConfirmClearCallLog(_))
+            ));
+            assert!(
+                !app.backend
+                    .take_demo_commands()
+                    .iter()
+                    .any(|command| matches!(command, crate::backend::Command::ClearCallLog { .. }))
+            );
+        };
+
+        open_dialog(&mut app);
+        click_review_button(&mut app, &ctx, "Cancel");
+        assert!(app.dialog.is_none() && !app.call_log.is_empty());
+        assert!(
+            !app.backend
+                .take_demo_commands()
+                .iter()
+                .any(|command| matches!(command, crate::backend::Command::ClearCallLog { .. }))
+        );
+
+        open_dialog(&mut app);
+        click_review_button(&mut app, &ctx, "Clear");
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.backend
+                .take_demo_commands()
+                .iter()
+                .filter(|command| matches!(command, crate::backend::Command::ClearCallLog { .. }))
+                .count(),
+            1
+        );
     }
 
     /// Our own albums lay their tiles out in reading order even though an
@@ -19465,9 +21614,9 @@ mod tests {
     /// too long even for two lines is cut at the end of the second.
     #[test]
     fn long_document_names_take_two_lines_before_they_are_cut() {
-        fn texts(shape: &egui::Shape, out: &mut Vec<std::sync::Arc<egui::Galley>>) {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(egui::Pos2, std::sync::Arc<egui::Galley>)>) {
             match shape {
-                egui::Shape::Text(text) => out.push(text.galley.clone()),
+                egui::Shape::Text(text) => out.push((text.pos, text.galley.clone())),
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
                 _ => {}
             }
@@ -19486,14 +21635,15 @@ mod tests {
                 },
             );
         }
-        // The chat list's preview names the newest one too, on one line.
+        // The chat list also shows the latest document's bare name on one line;
+        // inspect the conversation pane's document bubble on the right.
         let galley = |name: &str| {
             drawn
                 .iter()
-                .filter(|galley| galley.text() == name)
-                .max_by_key(|galley| galley.rows.len())
-                .cloned()
-                .unwrap_or_else(|| panic!("{name:?} is not drawn"))
+                .filter(|(pos, galley)| pos.x > 300.0 && galley.text() == name)
+                .map(|(_, galley)| galley.clone())
+                .next()
+                .unwrap_or_else(|| panic!("{name:?} is not drawn in the conversation"))
         };
         let [first, second, longest] = LONG_DOCUMENT_NAMES;
         for name in [first, second] {
@@ -19811,7 +21961,15 @@ mod tests {
         render(&mut app, &ctx);
         app.actions
             .push(crate::model::Action::PreviewSticker(path.clone()));
-        let drawn = |app: &mut App| {
+        // An animation reuses one playback GPU texture and updates its pixels
+        // in place (`textures_delta.set` with `pos: None`) as frames advance,
+        // so group whole-frame non-atlas uploads by texture id and require a
+        // single drawn texture to receive at least 3 distinct frames.
+        let mut uploads: std::collections::HashMap<
+            egui::TextureId,
+            std::collections::HashSet<Vec<egui::Color32>>,
+        > = std::collections::HashMap::new();
+        let mut step = |app: &mut App| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -19826,25 +21984,43 @@ mod tests {
                     app.frame_ui(ui);
                 },
             );
-            output.textures_delta.clear();
-            output
+            let drawn_ids: std::collections::HashSet<_> = output
                 .shapes
                 .iter()
                 .map(|clipped| clipped.shape.texture_id())
-                .collect::<std::collections::HashSet<_>>()
+                .collect();
+            for (id, deltas) in &output.textures_delta.set {
+                if *id == egui::TextureId::Managed(0) || !drawn_ids.contains(id) {
+                    continue;
+                }
+                for delta in deltas {
+                    if delta.pos.is_some() {
+                        continue;
+                    }
+                    let egui::ImageData::Color(image) = &delta.image;
+                    uploads
+                        .entry(*id)
+                        .or_default()
+                        .insert(image.pixels().to_vec());
+                }
+            }
+            output.textures_delta.clear();
+            uploads
+                .values()
+                .map(std::collections::HashSet::len)
+                .max()
+                .unwrap_or(0)
         };
-        let first = drawn(&mut app);
+        let mut max_frames = step(&mut app);
         assert!(app.sticker_view.as_ref().expect("open").animated());
-        let mut seen = std::collections::HashSet::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while seen.len() < 3 && std::time::Instant::now() < deadline {
+        while max_frames < 3 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(30));
-            seen.extend(drawn(&mut app).difference(&first).copied());
+            max_frames = step(&mut app);
         }
         assert!(
-            seen.len() >= 3,
-            "the viewer showed {} new frames",
-            seen.len()
+            max_frames >= 3,
+            "the viewer's playback texture showed only {max_frames} distinct frames"
         );
     }
 
@@ -20633,6 +22809,43 @@ mod tests {
             crate::backend::Command::SearchGifs { offset: 24, key, .. } if key == "corrected-offline-demo")));
     }
 
+    /// Escape closes a composer menu opened from the keyboard and leaves the
+    /// draft as it was: focused, with the same text selected.
+    #[test]
+    fn escape_from_the_composer_menu_returns_to_the_selected_text() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        app.composer = "Hi 👋 café!".into();
+        render(&mut app, &ctx);
+        let id = egui::Id::unique("composer-text");
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(3),
+                egui::text::CCursor::new(9),
+            )));
+        egui::TextEdit::store_state(&ctx, id, state);
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        render(&mut app, &ctx);
+        for (pressed, modifiers) in [
+            (egui::Key::F10, egui::Modifiers::SHIFT),
+            (egui::Key::Escape, egui::Modifiers::NONE),
+        ] {
+            frame_sized(&mut app, &ctx, 780.0, vec![key(pressed, modifiers)]);
+            // The passes after the key are where focus used to be lost.
+            render(&mut app, &ctx);
+            render(&mut app, &ctx);
+            let open = pressed == egui::Key::F10;
+            assert_eq!(egui::Popup::is_id_open(&ctx, id.with("popup")), open);
+            assert_eq!(ctx.memory(|memory| memory.has_focus(id)), !open);
+        }
+        // Typing replaces the text that is still selected.
+        frame_sized(&mut app, &ctx, 780.0, vec![egui::Event::Text("x".into())]);
+        assert_eq!(app.composer, "Hi x!");
+    }
+
     #[test]
     fn composer_format_menu_preserves_selection_for_mouse_and_keyboard() {
         for keyboard in [false, true] {
@@ -20749,6 +22962,283 @@ mod tests {
                 assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
                 assert_eq!(app.composer, "Hi *👋 café*!");
             }
+        }
+    }
+
+    /// The formatting bar's buttons, by their names, with their centres.
+    fn format_bar(app: &mut App, ctx: &egui::Context) -> Vec<(String, egui::Pos2)> {
+        let names = [
+            format!("Bold ({})", crate::ui::keys::label("Ctrl+B")),
+            format!("Italic ({})", crate::ui::keys::label("Ctrl+I")),
+            "Strikethrough".to_owned(),
+            "Monospace".to_owned(),
+        ];
+        let nodes = accessible_nodes(app, ctx, vec![]);
+        // The context menu has items of the same names.
+        if !crate::ui::format_bar::shown(ctx) {
+            return Vec::new();
+        }
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let node = nodes.iter().find(|(label, _, _)| *label == name)?;
+                Some((name, node.2))
+            })
+            .collect()
+    }
+
+    /// An open chat with a draft, `selection` of which is selected.
+    fn selected_draft(mut app: App, selection: (usize, usize)) -> (App, egui::Context, egui::Id) {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        app.composer = "Hi 👋 café!".into();
+        render(&mut app, &ctx);
+        let id = egui::Id::unique("composer-text");
+        select_draft(&ctx, selection);
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        render(&mut app, &ctx);
+        (app, ctx, id)
+    }
+
+    fn select_draft(ctx: &egui::Context, selection: (usize, usize)) {
+        let id = egui::Id::unique("composer-text");
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(selection.0),
+                egui::text::CCursor::new(selection.1),
+            )));
+        egui::TextEdit::store_state(ctx, id, state);
+    }
+
+    /// Each button formats the selected text as the menu does, and a press on
+    /// it never takes the keyboard or the selection from the composer.
+    #[test]
+    fn composer_format_bar_formats_the_selection_and_keeps_focus() {
+        let formatted = [
+            "Hi *👋 café*!",
+            "Hi _👋 café_!",
+            "Hi ~👋 café~!",
+            "Hi ```👋 café```!",
+        ];
+        for (index, formatted) in formatted.into_iter().enumerate() {
+            // Swept from the end, a selection counts the same.
+            let selection = if index % 2 == 0 { (3, 9) } else { (9, 3) };
+            let (mut app, ctx, id) = selected_draft(app(), selection);
+            let bar = format_bar(&mut app, &ctx);
+            assert_eq!(bar.len(), 4, "{bar:?}");
+            let at = bar[index].1;
+            let selected = crate::ui::format_bar::selection(&ctx);
+            assert_eq!(selected, Some((3, 9)));
+            for events in [
+                vec![egui::Event::PointerMoved(at)],
+                vec![primary(at, true)],
+                vec![],
+            ] {
+                frame_sized(&mut app, &ctx, 780.0, events);
+                assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
+                assert_eq!(crate::ui::format_bar::selection(&ctx), selected);
+                assert!(crate::ui::format_bar::shown(&ctx), "held on the bar");
+            }
+            frame_sized(&mut app, &ctx, 780.0, vec![primary(at, false)]);
+            assert_eq!(app.composer, formatted);
+            render(&mut app, &ctx);
+            assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
+            // The text stays selected, so the same button takes it off again.
+            let at = format_bar(&mut app, &ctx)[index].1;
+            frame_sized(&mut app, &ctx, 780.0, vec![egui::Event::PointerMoved(at)]);
+            frame_sized(&mut app, &ctx, 780.0, vec![primary(at, true)]);
+            frame_sized(&mut app, &ctx, 780.0, vec![primary(at, false)]);
+            assert_eq!(app.composer, "Hi 👋 café!");
+        }
+    }
+
+    /// The bar waits for the mouse to finish selecting, and goes with the
+    /// selection, the context menu, and the sent message.
+    #[test]
+    fn composer_format_bar_shows_only_for_a_finished_selection() {
+        let (mut app, ctx, id) = selected_draft(app(), (4, 4));
+        assert!(format_bar(&mut app, &ctx).is_empty(), "nothing selected");
+
+        let field = ctx.read_response(id).unwrap().rect;
+        let from = field.left_center() + egui::vec2(1.0, 0.0);
+        let to = from + egui::vec2(60.0, 0.0);
+        frame_sized(&mut app, &ctx, 780.0, vec![egui::Event::PointerMoved(from)]);
+        frame_sized(&mut app, &ctx, 780.0, vec![primary(from, true)]);
+        frame_sized(&mut app, &ctx, 780.0, vec![egui::Event::PointerMoved(to)]);
+        assert!(crate::ui::format_bar::selection(&ctx).is_some());
+        assert!(format_bar(&mut app, &ctx).is_empty(), "still selecting");
+        frame_sized(&mut app, &ctx, 780.0, vec![primary(to, false)]);
+        render(&mut app, &ctx);
+        let bar = format_bar(&mut app, &ctx);
+        assert_eq!(bar.len(), 4);
+        assert!(bar.iter().all(|(_, at)| at.y < field.top()), "{bar:?}");
+
+        frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![key(egui::Key::F10, egui::Modifiers::SHIFT)],
+        );
+        render(&mut app, &ctx);
+        assert!(format_bar(&mut app, &ctx).is_empty(), "the menu is open");
+
+        let (mut app, ctx, _) = selected_draft(self::app(), (3, 9));
+        assert_eq!(format_bar(&mut app, &ctx).len(), 4);
+        frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        render(&mut app, &ctx);
+        assert_eq!(app.composer, "");
+        assert!(format_bar(&mut app, &ctx).is_empty(), "sent");
+    }
+
+    /// Whichever line is selected, the bar covers none of the draft and stays
+    /// in the window, down to the smallest one the app allows.
+    #[test]
+    fn composer_format_bar_never_covers_the_draft() {
+        // The last draft has more lines than the composer shows at once.
+        for lines in [1, 3, 6, 9] {
+            for size in [egui::vec2(1180.0, 780.0), egui::vec2(400.0, 300.0)] {
+                for last in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut app = app();
+                    app.attach(&ctx);
+                    app.composer = vec!["some words"; lines].join("\n");
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                    let mut draw = || {
+                        let mut output = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            },
+                            |ui| {
+                                let ctx = ui.ctx().clone();
+                                app.background_frame(&ctx);
+                                app.frame_ui(ui);
+                            },
+                        );
+                        output.textures_delta.clear();
+                    };
+                    draw();
+                    let start = if last { (lines - 1) * 11 } else { 0 };
+                    select_draft(&ctx, (start, start + 4));
+                    let id = egui::Id::unique("composer-text");
+                    ctx.memory_mut(|memory| memory.request_focus(id));
+                    for _ in 0..3 {
+                        draw();
+                    }
+                    let case = format!("{lines} lines, {size:?}, last={last}");
+                    let field = ctx.read_response(id).unwrap().interact_rect;
+                    // Scrolled out of view, a selection has no bar.
+                    let Some(bar) = crate::ui::format_bar::rect(&ctx) else {
+                        assert!(lines > 6, "no bar: {case}");
+                        continue;
+                    };
+                    assert!(screen.contains_rect(bar), "{bar:?}: {case}");
+                    // The text's top, or the field's once it scrolls past that.
+                    let text: egui::Rect = ctx
+                        .data(|data| data.get_temp(crate::ui::conversation::composer_text_id()))
+                        .unwrap();
+                    let top = text.top().max(field.top());
+                    assert!(bar.bottom() < top, "{bar:?} {top}: {case}");
+                    assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
+                }
+            }
+        }
+    }
+
+    /// Escape puts the bar away first, and only the next one closes the chat.
+    #[test]
+    fn escape_closes_the_format_bar_before_the_chat() {
+        let (mut app, ctx, id) = selected_draft(app(), (3, 9));
+        let escape = || vec![key(egui::Key::Escape, egui::Modifiers::NONE)];
+        frame_sized(&mut app, &ctx, 780.0, escape());
+        render(&mut app, &ctx);
+        assert!(format_bar(&mut app, &ctx).is_empty());
+        assert!(app.open_chat.is_some());
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
+        assert_eq!(crate::ui::format_bar::selection(&ctx), Some((3, 9)));
+
+        // Another selection brings it back.
+        select_draft(&ctx, (0, 2));
+        render(&mut app, &ctx);
+        assert_eq!(format_bar(&mut app, &ctx).len(), 4);
+
+        frame_sized(&mut app, &ctx, 780.0, escape());
+        render(&mut app, &ctx);
+        frame_sized(&mut app, &ctx, 780.0, escape());
+        assert!(app.open_chat.is_none());
+    }
+
+    /// A ringing call covers the composer, which keeps its focus and its
+    /// selection underneath.
+    #[test]
+    fn composer_format_bar_hides_under_the_call_screen() {
+        let (mut app, ctx, _) = selected_draft(app(), (3, 9));
+        assert_eq!(format_bar(&mut app, &ctx).len(), 4);
+        call_sample(&mut app, true, false);
+        app.call_surface_hidden = false;
+        render(&mut app, &ctx);
+        assert!(format_bar(&mut app, &ctx).is_empty());
+        app.call_surface_hidden = true;
+        render(&mut app, &ctx);
+        assert_eq!(format_bar(&mut app, &ctx).len(), 4);
+    }
+
+    /// Another draft can have the same characters selected.
+    #[test]
+    fn a_closed_format_bar_stays_closed_only_for_its_draft() {
+        let (mut app, ctx, _) = selected_draft(app(), (3, 9));
+        frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        render(&mut app, &ctx);
+        assert!(format_bar(&mut app, &ctx).is_empty());
+        // The next chat's draft can even read the same.
+        let other = SAMPLES[1].id;
+        assert_ne!(app.open_chat.as_deref(), Some(other));
+        let draft = app.composer.clone();
+        app.drafts.insert(other.into(), draft);
+        app.actions
+            .push(crate::model::Action::OpenChat(other.into()));
+        render(&mut app, &ctx);
+        assert_eq!(app.open_chat.as_deref(), Some(other));
+        assert_eq!(app.composer, "Hi 👋 café!");
+        assert_eq!(crate::ui::format_bar::selection(&ctx), Some((3, 9)));
+        assert_eq!(format_bar(&mut app, &ctx).len(), 4);
+    }
+
+    /// The buttons follow the interface's reading direction.
+    #[test]
+    fn composer_format_bar_is_mirrored_in_a_right_to_left_language() {
+        for rtl in [false, true] {
+            let mut app = app();
+            if rtl {
+                app.locale = crate::i18n::Locale::Hebrew;
+            }
+            let (mut app, ctx, _) = selected_draft(app, (3, 9));
+            // The shortcuts are the same in every language.
+            let centre = |nodes: &[(String, egui::accesskit::Role, egui::Pos2)], keys: &str| {
+                let keys = crate::ui::keys::label(keys);
+                nodes
+                    .iter()
+                    .find(|(label, _, at)| label.ends_with(&format!("({keys})")) && at.y > 400.0)
+                    .unwrap_or_else(|| panic!("no {keys} button, rtl={rtl}"))
+                    .2
+            };
+            let nodes = accessible_nodes(&mut app, &ctx, vec![]);
+            let bold = centre(&nodes, "Ctrl+B");
+            let italic = centre(&nodes, "Ctrl+I");
+            assert_eq!(bold.x > italic.x, rtl);
         }
     }
 
@@ -21133,22 +23623,8 @@ mod tests {
             .filter_map(|message| message.content.media()?.path.as_ref())
             .map(|path| crate::util::image_uri(path))
             .collect();
-        for _ in 0..200 {
-            render(&mut app, &ctx);
-            let ready = paths.iter().all(|uri| {
-                matches!(
-                    ctx.try_load_texture(
-                        uri,
-                        egui::TextureOptions::default(),
-                        egui::SizeHint::default()
-                    ),
-                    Ok(egui::load::TexturePoll::Ready { .. })
-                )
-            });
-            if ready {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        for uri in paths {
+            wait_for_viewer_texture(&ctx, &uri);
         }
         render(&mut app, &ctx);
         app.composer = "unsent draft".into();
@@ -21265,6 +23741,25 @@ mod tests {
         );
     }
 
+    /// The shared decoder queue can outlast a simulated gesture in parallel tests.
+    fn wait_for_viewer_texture(ctx: &egui::Context, uri: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while let egui::load::TexturePoll::Pending { .. } = ctx
+            .try_load_texture(
+                uri,
+                crate::ui::image_preview::VIEWER_TEXTURE_OPTIONS,
+                egui::SizeHint::default(),
+            )
+            .expect("the demo photo decodes")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "demo photo stayed pending: {uri}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Opens the sample photo in the preview and waits for it to decode, so
     /// input meets a settled, fitted picture. Returns the fitted scale.
     fn open_sample_preview(app: &mut App, ctx: &egui::Context) -> f32 {
@@ -21283,20 +23778,7 @@ mod tests {
             chat: crate::demo::SAMPLES[0].id.to_owned(),
             message: "ada-photo".to_owned(),
         });
-        for _ in 0..200 {
-            render(app, ctx);
-            if matches!(
-                ctx.try_load_texture(
-                    &uri,
-                    crate::ui::image_preview::VIEWER_TEXTURE_OPTIONS,
-                    egui::SizeHint::default(),
-                ),
-                Ok(egui::load::TexturePoll::Ready { .. })
-            ) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_for_viewer_texture(ctx, &uri);
         render(app, ctx);
         app.image_preview.as_ref().unwrap().scale()
     }
@@ -21903,6 +24385,460 @@ mod tests {
         assert_eq!(app.picker, None);
         assert_eq!(app.settings.recent_emoji.first(), Some(&app.composer));
         assert!(ctx.memory(|memory| memory.has_focus(egui::Id::unique("composer-text"))));
+    }
+
+    /// Types `text` one character at a time, as a person would.
+    fn type_by_hand(app: &mut App, ctx: &egui::Context, text: &str) {
+        for character in text.chars() {
+            frame_with(app, ctx, vec![egui::Event::Text(character.to_string())]);
+        }
+        render(app, ctx);
+    }
+
+    /// Presses Enter in the composer and returns the texts it sent.
+    fn send_with_enter(app: &mut App, ctx: &egui::Context) -> Vec<String> {
+        app.backend.take_demo_commands();
+        frame_with(app, ctx, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        render(app, ctx);
+        app.backend
+            .take_demo_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                crate::backend::Command::SendText { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn backspace(app: &mut App, ctx: &egui::Context) {
+        frame_with(
+            app,
+            ctx,
+            vec![key(egui::Key::Backspace, egui::Modifiers::NONE)],
+        );
+        render(app, ctx);
+    }
+
+    fn composer_cursor(ctx: &egui::Context) -> Option<usize> {
+        egui::TextEdit::load_state(ctx, egui::Id::unique("composer-text"))
+            .and_then(|state| state.cursor.char_range())
+            .map(|range| range.primary.index.0)
+    }
+
+    /// #1276: `<3` and a space give a heart, as on the phone, and typing
+    /// goes on after it.
+    #[test]
+    fn a_space_after_an_emoticon_turns_it_into_its_emoji() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "love you <3");
+        assert_eq!(
+            app.composer, "love you <3",
+            "nothing converts before the space"
+        );
+        type_by_hand(&mut app, &ctx, " ");
+        assert_eq!(app.composer, "love you ❤️ ");
+        assert_eq!(composer_cursor(&ctx), Some("love you ❤️ ".chars().count()));
+        type_by_hand(&mut app, &ctx, "so much ;-) ok");
+        assert_eq!(app.composer, "love you ❤️ so much 😉 ok");
+        assert_eq!(
+            send_with_enter(&mut app, &ctx),
+            ["love you ❤️ so much 😉 ok"]
+        );
+    }
+
+    /// #442 was closed because `<3` then `0` became a heart and a 0.
+    #[test]
+    fn an_emoticon_that_goes_on_stays_text() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "<30 x<3 https:// 7) and 8) ");
+        assert_eq!(app.composer, "<30 x<3 https:// 7) and 8) ");
+        type_by_hand(&mut app, &ctx, "`a <3 ");
+        assert_eq!(
+            app.composer, "<30 x<3 https:// 7) and 8) `a <3 ",
+            "monospace stays"
+        );
+    }
+
+    #[test]
+    fn a_new_line_finishes_an_emoticon_too() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "hi :)");
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![key(egui::Key::Enter, egui::Modifiers::SHIFT)],
+        );
+        render(&mut app, &ctx);
+        assert_eq!(app.composer, "hi 🙂\n");
+    }
+
+    #[test]
+    fn sending_finishes_a_last_emoticon() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "see you <3");
+        assert_eq!(send_with_enter(&mut app, &ctx), ["see you ❤️"]);
+        type_by_hand(&mut app, &ctx, "room <30");
+        assert_eq!(send_with_enter(&mut app, &ctx), ["room <30"]);
+    }
+
+    /// The escape hatch #230 asked for, without a setting: Backspace right
+    /// after a conversion brings the emoticon back, and it then stays text.
+    #[test]
+    fn backspace_right_after_a_conversion_keeps_the_emoticon() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "a <3 ");
+        assert_eq!(app.composer, "a ❤️ ");
+        backspace(&mut app, &ctx);
+        assert_eq!(
+            app.composer, "a <3 ",
+            "Backspace undoes the conversion only"
+        );
+        assert_eq!(composer_cursor(&ctx), Some(5));
+        backspace(&mut app, &ctx);
+        assert_eq!(app.composer, "a <3", "a second Backspace deletes as usual");
+        type_by_hand(&mut app, &ctx, " ");
+        assert_eq!(
+            app.composer, "a <3 ",
+            "a declined emoticon does not come back"
+        );
+        type_by_hand(&mut app, &ctx, "b <3 ");
+        assert_eq!(app.composer, "a <3 b ❤️ ", "a later one still converts");
+        assert_eq!(send_with_enter(&mut app, &ctx), ["a <3 b ❤️"]);
+
+        // A fresh draft starts with nothing declined.
+        type_by_hand(&mut app, &ctx, "a <3");
+        assert_eq!(send_with_enter(&mut app, &ctx), ["a ❤️"]);
+    }
+
+    #[test]
+    fn backspace_after_other_typing_deletes_as_usual() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "<3 x");
+        backspace(&mut app, &ctx);
+        assert_eq!(app.composer, "❤️ ");
+        backspace(&mut app, &ctx);
+        assert_eq!(app.composer, "❤️", "the undo ended with the next edit");
+    }
+
+    /// Found recording the pull request's captures: Ctrl+A and Backspace
+    /// in one frame clear the draft rather than undoing the conversion.
+    #[test]
+    fn select_all_and_backspace_in_one_frame_clear_the_draft() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "love you <3 ");
+        assert_eq!(app.composer, "love you ❤️ ");
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![
+                key(egui::Key::A, egui::Modifiers::COMMAND),
+                key(egui::Key::Backspace, egui::Modifiers::NONE),
+            ],
+        );
+        render(&mut app, &ctx);
+        assert_eq!(app.composer, "");
+    }
+
+    fn other_chat(app: &App) -> crate::model::ChatId {
+        app.chats
+            .iter()
+            .map(|chat| chat.id.clone())
+            .find(|id| Some(id) != app.open_chat.as_ref())
+            .expect("the demo has a second chat")
+    }
+
+    /// Review of #1319: a pasted emoticon is not converted on send either.
+    #[test]
+    fn a_pasted_last_word_is_sent_as_pasted() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        frame_with(&mut app, &ctx, vec![egui::Event::Paste("hello <3".into())]);
+        render(&mut app, &ctx);
+        assert_eq!(send_with_enter(&mut app, &ctx), ["hello <3"]);
+        // Typing after the paste is typing again.
+        frame_with(&mut app, &ctx, vec![egui::Event::Paste("hello ".into())]);
+        type_by_hand(&mut app, &ctx, "<3");
+        assert_eq!(send_with_enter(&mut app, &ctx), ["hello ❤️"]);
+    }
+
+    /// Review of #1319: Backspace and a letter in one frame both land, as
+    /// ordinary editing, rather than the letter cancelling the undo.
+    #[test]
+    fn backspace_and_a_letter_in_one_frame_both_land() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "<3 ");
+        assert_eq!(app.composer, "❤️ ");
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![
+                key(egui::Key::Backspace, egui::Modifiers::NONE),
+                egui::Event::Text("x".into()),
+            ],
+        );
+        render(&mut app, &ctx);
+        assert_eq!(app.composer, "❤️x");
+    }
+
+    /// Review of #1319: an emoticon kept as text belongs to its own chat's
+    /// draft, and outlives a visit to another chat.
+    #[test]
+    fn a_declined_emoticon_stays_with_its_chat() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let first = app.open_chat.clone().expect("a chat is open");
+        let second = other_chat(&app);
+
+        type_by_hand(&mut app, &ctx, "<3 ");
+        backspace(&mut app, &ctx);
+        assert_eq!(app.composer, "<3 ");
+
+        app.actions.push(crate::model::Action::OpenChat(second));
+        render(&mut app, &ctx);
+        type_by_hand(&mut app, &ctx, "<3 ");
+        assert_eq!(app.composer, "❤️ ", "the other chat converts as usual");
+        assert_eq!(send_with_enter(&mut app, &ctx), ["❤️"]);
+
+        app.actions.push(crate::model::Action::OpenChat(first));
+        render(&mut app, &ctx);
+        assert_eq!(app.composer, "<3 ", "the first chat keeps its draft");
+        backspace(&mut app, &ctx);
+        assert_eq!(send_with_enter(&mut app, &ctx), ["<3"], "and its choice");
+    }
+
+    /// Review of #1319: every emoticon kept as text in a draft stays text.
+    #[test]
+    fn two_declined_emoticons_in_one_draft_both_stay_text() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "<3 ");
+        backspace(&mut app, &ctx);
+        type_by_hand(&mut app, &ctx, ":) ");
+        backspace(&mut app, &ctx);
+        assert_eq!(app.composer, "<3 :) ");
+        for _ in 0..4 {
+            backspace(&mut app, &ctx);
+        }
+        assert_eq!(app.composer, "<3");
+        assert_eq!(send_with_enter(&mut app, &ctx), ["<3"]);
+    }
+
+    /// Second review of #1319: a pasted emoticon stays text when a space is
+    /// typed after it, while one typed after the paste still converts.
+    #[test]
+    fn a_space_after_a_pasted_emoticon_leaves_it_alone() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        frame_with(&mut app, &ctx, vec![egui::Event::Paste("<3".into())]);
+        render(&mut app, &ctx);
+        type_by_hand(&mut app, &ctx, " ");
+        assert_eq!(app.composer, "<3 ");
+        type_by_hand(&mut app, &ctx, ":) ");
+        assert_eq!(app.composer, "<3 🙂 ");
+    }
+
+    /// Second review of #1319: each chat's draft remembers its own typed
+    /// emoticon, so another chat's typing or sending leaves it alone.
+    #[test]
+    fn a_typed_emoticon_stays_with_its_chat() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let first = app.open_chat.clone().expect("a chat is open");
+        let second = other_chat(&app);
+
+        type_by_hand(&mut app, &ctx, "<3");
+        app.actions.push(crate::model::Action::OpenChat(second));
+        render(&mut app, &ctx);
+        type_by_hand(&mut app, &ctx, "hi :)");
+        assert_eq!(send_with_enter(&mut app, &ctx), ["hi 🙂"]);
+
+        app.actions.push(crate::model::Action::OpenChat(first));
+        render(&mut app, &ctx);
+        assert_eq!(app.composer, "<3");
+        assert_eq!(send_with_enter(&mut app, &ctx), ["❤️"]);
+    }
+
+    /// An input method may send a last character and its space as one text.
+    #[test]
+    fn a_character_and_space_typed_together_still_convert() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "<");
+        frame_with(&mut app, &ctx, vec![egui::Event::Text("3 ".into())]);
+        render(&mut app, &ctx);
+        assert_eq!(app.composer, "❤️ ");
+    }
+
+    /// Third review of #1319: an input method's committed text is typed.
+    #[test]
+    fn an_input_methods_committed_emoticon_converts() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("<3".into()))],
+        );
+        render(&mut app, &ctx);
+        assert_eq!(app.composer, "<3");
+        type_by_hand(&mut app, &ctx, " ");
+        assert_eq!(app.composer, "❤️ ");
+    }
+
+    /// Third review of #1319: keys typed together in one frame still count.
+    #[test]
+    fn an_emoticon_typed_in_one_frame_converts() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("<".into()),
+                egui::Event::Text("3".into()),
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        render(&mut app, &ctx);
+        assert_eq!(app.composer, "❤️ ");
+    }
+
+    /// Third review of #1319: a click in the same frame as Backspace may
+    /// have moved the caret, so Backspace edits rather than undoing.
+    #[test]
+    fn a_click_with_backspace_does_not_undo() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "<3 ");
+        assert_eq!(app.composer, "❤️ ");
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerButton {
+                    pos: egui::pos2(1.0, 1.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key(egui::Key::Backspace, egui::Modifiers::NONE),
+            ],
+        );
+        render(&mut app, &ctx);
+        assert!(
+            app.composer.starts_with("❤️"),
+            "not undone: {:?}",
+            app.composer
+        );
+    }
+
+    /// Third review of #1319: typing earlier in the message keeps a typed
+    /// last emoticon eligible on send.
+    #[test]
+    fn typing_before_an_emoticon_keeps_it_typed() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "<3");
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![key(egui::Key::Home, egui::Modifiers::NONE)],
+        );
+        type_by_hand(&mut app, &ctx, "hi ");
+        assert_eq!(app.composer, "hi <3");
+        assert_eq!(send_with_enter(&mut app, &ctx), ["hi ❤️"]);
+    }
+
+    #[test]
+    fn pasted_emoticons_stay_text() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        frame_with(&mut app, &ctx, vec![egui::Event::Paste("<3 ;) ".into())]);
+        render(&mut app, &ctx);
+        assert_eq!(app.composer, "<3 ;) ");
+    }
+
+    #[test]
+    fn an_undo_does_not_follow_the_reader_to_another_chat() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+
+        type_by_hand(&mut app, &ctx, "<3 ");
+        let undo = app.emoticon_undo.clone().expect("a conversion to undo");
+        assert!(undo.applies(&app));
+        let other = app
+            .chats
+            .iter()
+            .map(|chat| chat.id.clone())
+            .find(|id| Some(id) != app.open_chat.as_ref())
+            .expect("the demo has a second chat");
+        app.open_chat = Some(other);
+        assert!(!undo.applies(&app), "another chat's draft is not this one");
     }
 
     #[test]
@@ -22912,6 +25848,58 @@ mod tests {
         assert!(!app.scroll_to_bottom, "heading up releases the pin");
     }
 
+    /// Settings' message text size reaches the bubbles through their own
+    /// layout: the text is drawn at that size, the bubble is measured for it,
+    /// and the composer keeps its size.
+    #[test]
+    fn the_message_text_size_scales_bubbles_but_not_the_composer() {
+        let measure = |percent: u8| {
+            let mut app = app();
+            app.settings.bubble_text_percent = percent;
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            for _ in 0..3 {
+                render(&mut app, &ctx);
+            }
+            let chat = sample_ids()[0].to_owned();
+            let bubble = crate::ui::conversation::bubble_id(&chat, "ada-reply");
+            let get = |id: egui::Id| {
+                ctx.data(|data| data.get_temp::<egui::Rect>(id))
+                    .expect("drawn")
+            };
+            (
+                get(bubble.with("body")),
+                get(bubble.with("rect")),
+                get(crate::ui::composer_rect_id()),
+            )
+        };
+        let (small_body, small_bubble, small_composer) = measure(80);
+        let (body, bubble, composer) = measure(100);
+        let (large_body, large_bubble, large_composer) = measure(120);
+        // The drawn text follows the size, near enough in proportion.
+        for (sized, factor) in [(small_body, 0.8), (large_body, 1.2)] {
+            let ratio = sized.height() / body.height();
+            assert!(
+                (ratio - factor).abs() < 0.1,
+                "text at {factor}x is {ratio}x as tall"
+            );
+        }
+        // The bubble is measured at the same size: it grows by what its
+        // text grew, and no wider text is left to wrap onto another line.
+        for (text, frame) in [(small_body, small_bubble), (large_body, large_bubble)] {
+            let grown = frame.height() - bubble.height();
+            let text_grown = text.height() - body.height();
+            assert!(
+                (grown - text_grown).abs() <= 2.0,
+                "the bubble grew {grown} for text that grew {text_grown}"
+            );
+        }
+        assert!(small_bubble.width() < bubble.width() && bubble.width() < large_bubble.width());
+        // The composer is not a bubble.
+        assert_eq!(small_composer.height(), composer.height());
+        assert_eq!(large_composer.height(), composer.height());
+    }
+
     /// #241: while selecting, a click on a message's text or beside its
     /// bubble adds it, not only a click on the bubble's padding.
     #[test]
@@ -22966,6 +25954,47 @@ mod tests {
         // And a second click on the text leaves the message out again.
         click(&mut app, rect("ada-reply", "body").center());
         assert_eq!(selected(&app), ["ada-doc", "ada-voice"]);
+    }
+
+    /// Dragging along a voice message's waveform scrubs it, as on the phone,
+    /// rather than sweeping messages into a selection.
+    #[test]
+    fn dragging_a_voice_waveform_scrubs_instead_of_selecting() {
+        let mut app = app();
+        apply_flags(&mut app, Some("voice"));
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        for _ in 0..3 {
+            render(&mut app, &ctx);
+        }
+        let chat = sample_ids()[0].to_owned();
+        let id = crate::ui::conversation::bubble_id(&chat, "ada-voice").with("voice-waveform");
+        let wave = ctx
+            .data(|data| data.get_temp::<egui::Rect>(id))
+            .expect("the voice message is on screen");
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let from = egui::pos2(wave.left() + wave.width() * 0.2, wave.center().y);
+        let to = egui::pos2(wave.left() + wave.width() * 0.7, wave.center().y);
+        frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+        frame_with(&mut app, &ctx, vec![button(from, true)]);
+        for step in 1..=5 {
+            let pos = from.lerp(to, step as f32 / 5.0);
+            frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+            assert!(app.sweep.is_none(), "the drag sweeps no messages");
+        }
+        frame_with(&mut app, &ctx, vec![button(to, false)]);
+        render(&mut app, &ctx);
+        assert!(app.selection.is_none(), "scrubbing selects nothing");
+        assert_ne!(
+            app.player.status("ada-voice").state,
+            crate::audio::State::Idle,
+            "letting go seeks there"
+        );
     }
 
     /// #1054: while selecting, a voice message's play button and waveform
@@ -23527,7 +26556,7 @@ mod tests {
                     message.id = id.into();
                     message
                 })
-                .to_vec();
+                .into();
             app.selection = Some((chat.clone(), vec!["pdf-1".into()]));
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
@@ -23779,6 +26808,42 @@ mod tests {
     }
 
     #[test]
+    fn history_recovery_in_the_demo_can_be_cancelled_and_retried() {
+        use crate::model::Action;
+        use crate::ui::focus::{Stop, stops};
+        let mut app = app();
+        apply_flags(&mut app, Some("short-chat,history-recovery"));
+        let chat = app.open_chat.clone().unwrap();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        assert!(
+            stops(&ctx)
+                .iter()
+                .any(|(stop, _)| *stop == Stop::CancelHistoryRecovery)
+        );
+        app.actions
+            .push(Action::CancelHistoryRecovery(chat.clone()));
+        // Keep the short chat from automatically asking before the manual retry.
+        app.conversations.get_mut(&chat).unwrap().phone_exhausted = true;
+        render(&mut app, &ctx);
+        assert!(
+            stops(&ctx)
+                .iter()
+                .any(|(stop, _)| *stop == Stop::RecoverHistory)
+        );
+        app.actions.push(Action::RecoverHistory(chat.clone()));
+        render(&mut app, &ctx);
+        assert!(app.conversations[&chat].fetching_phone);
+        for _ in 0..2 {
+            crate::demo::tour::respond(&mut app);
+            render(&mut app, &ctx);
+        }
+        assert!(!app.conversations[&chat].fetching_phone);
+        assert!(app.conversations[&chat].can_recover_history());
+    }
+
+    #[test]
     fn history_fidelity_message_menu_requests_before_the_chosen_message() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
@@ -23903,8 +26968,9 @@ mod tests {
                 .take_demo_commands()
                 .into_iter()
                 .filter_map(|command| match command {
-                    crate::backend::Command::SendContact { chat, contact, .. } => {
-                        Some((chat, contact))
+                    crate::backend::Command::SendContacts { chat, contacts } => {
+                        assert_eq!(contacts.len(), 1);
+                        Some((chat, contacts[0].0.clone()))
                     }
                     _ => None,
                 })
@@ -24351,7 +27417,8 @@ mod tests {
                     caption: None,
                     media: photo,
                 },
-            )];
+            )]
+            .into();
             app.open_message_menu = Some((chat.clone(), "copy-photo".into()));
             render(&mut app, &ctx);
             let nodes = accessible_nodes(&mut app, &ctx, Vec::new());
@@ -24678,16 +27745,14 @@ mod tests {
     /// Forward sits a step past reply and opens the same dialog the context
     /// menu does, for the message it is drawn beside.
     #[test]
-    fn clicking_the_hover_forward_control_opens_the_forward_dialog() {
+    fn clicking_the_hover_forward_control_starts_bulk_selection() {
         let mut app = app();
         let chat = sample_ids()[0].to_owned();
-        app.conversations.get_mut(&chat).unwrap().messages = vec![message(
-            &chat,
-            "forward-me",
-            false,
-            100,
-            Content::text("Forward me"),
-        )];
+        app.conversations.get_mut(&chat).unwrap().messages = vec![
+            message(&chat, "earlier", false, 99, Content::text("Earlier")),
+            message(&chat, "forward-me", false, 100, Content::text("Forward me")),
+        ]
+        .into();
         let ctx = egui::Context::default();
         app.attach(&ctx);
         for _ in 0..3 {
@@ -24724,34 +27789,36 @@ mod tests {
             vec![egui::Event::PointerMoved(pos), press(true)],
         );
         frame_with(&mut app, &ctx, vec![press(false)]);
-        assert!(
-            matches!(
-                &app.dialog,
-                Some(Dialog::Forward { messages, .. }) if messages == &["forward-me".to_owned()]
-            ),
-            "the control forwards this message, got {:?}",
-            app.dialog
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.selection,
+            Some((chat.clone(), vec!["forward-me".to_owned()])),
+            "the control starts bulk selection with this message ticked"
+        );
+        app.actions
+            .push(crate::model::Action::ToggleSelected("earlier".to_owned()));
+        render(&mut app, &ctx);
+        assert_eq!(
+            app.selection,
+            Some((chat, vec!["earlier".to_owned(), "forward-me".to_owned()])),
+            "toggling another message keeps chat order for bulk forwarding"
         );
     }
 
-    /// In an album the hover Forward acts on the hovered photo, so that photo,
-    /// not the first, decides whether it is offered.
+    /// In an album the hover Forward sends the whole protocol album in
+    /// source order once every member can be forwarded; a pending member
+    /// keeps the album from being offered.
     #[test]
-    fn album_hover_forward_follows_the_hovered_photo() {
-        let forwards = |first: Delivery, hovered: Delivery| {
+    fn album_hover_forward_sends_the_whole_album() {
+        let forward_from = |statuses: [Delivery; 4], hovered: &str| {
             let mut app = app();
             media_album_sample(&mut app, true);
             let chat = app.open_chat.clone().unwrap();
-            for (id, status) in [
-                ("album-0", first),
-                ("album-1", first),
-                ("album-2", hovered),
-                ("album-3", first),
-            ] {
+            for (index, status) in statuses.into_iter().enumerate() {
                 let row = app
                     .conversations
                     .get_mut(&chat)
-                    .and_then(|chat| chat.message_mut(id))
+                    .and_then(|chat| chat.message_mut(&format!("album-{index}")))
                     .expect("member");
                 row.from_me = true;
                 row.status = status;
@@ -24763,10 +27830,10 @@ mod tests {
             let tile = ctx
                 .data(|data| {
                     data.get_temp::<egui::Rect>(crate::ui::conversation::album_tile_id(
-                        &chat, "album-2",
+                        &chat, hovered,
                     ))
                 })
-                .expect("the third member's tile was drawn");
+                .expect("the hovered member's tile was drawn");
             for _ in 0..2 {
                 frame_with(
                     &mut app,
@@ -24791,16 +27858,294 @@ mod tests {
                 vec![egui::Event::PointerMoved(pos), press(true)],
             );
             frame_with(&mut app, &ctx, vec![press(false)]);
-            matches!(
-                &app.dialog,
-                Some(Dialog::Forward { messages, .. }) if messages == &["album-2".to_owned()]
-            )
+            (app.dialog, app.selection)
         };
-        assert!(
-            !forwards(Delivery::Sent, Delivery::Pending),
-            "an uploading photo"
+        let whole_album: Vec<String> = (0..4).map(|index| format!("album-{index}")).collect();
+        for hovered in ["album-0", "album-1", "album-2", "album-3"] {
+            assert_eq!(
+                forward_from([Delivery::Sent; 4], hovered),
+                (
+                    Some(Dialog::Forward {
+                        chat: SAMPLES[0].id.to_owned(),
+                        messages: whole_album.clone(),
+                    }),
+                    None,
+                ),
+                "hovering {hovered}"
+            );
+        }
+        assert_eq!(
+            forward_from(
+                [
+                    Delivery::Sent,
+                    Delivery::Pending,
+                    Delivery::Sent,
+                    Delivery::Sent
+                ],
+                "album-2"
+            ),
+            (
+                None,
+                Some((SAMPLES[0].id.to_owned(), vec!["album-2".to_owned()])),
+            ),
+            "an uploading sibling leaves the delivered tile forwardable alone"
         );
-        assert!(forwards(Delivery::Pending, Delivery::Sent), "a sent photo");
+        assert_eq!(
+            forward_from(
+                [
+                    Delivery::Pending,
+                    Delivery::Sent,
+                    Delivery::Sent,
+                    Delivery::Sent
+                ],
+                "album-2"
+            ),
+            (
+                None,
+                Some((SAMPLES[0].id.to_owned(), vec!["album-2".to_owned()])),
+            ),
+            "the hovered delivered tile forwards alone when a sibling is not ready"
+        );
+    }
+
+    /// Four loose pictures are only drawn as an album: Forward sends the
+    /// hovered picture alone.
+    #[test]
+    fn loose_album_hover_forward_sends_only_the_hovered_photo() {
+        let mut app = app();
+        media_album_sample(&mut app, false);
+        let chat = app.open_chat.clone().unwrap();
+        for row in &mut app.conversations.get_mut(&chat).unwrap().messages {
+            if let crate::model::Content::Image { caption, .. } = &mut row.content {
+                *caption = None;
+            }
+        }
+        assert_eq!(
+            crate::ui::conversation::row_starts(
+                &app.conversations.get(&chat).unwrap().messages,
+                false,
+                None
+            ),
+            [0],
+            "the four captionless pictures form one loose row"
+        );
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        render(&mut app, &ctx);
+        let tile = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(crate::ui::conversation::album_tile_id(
+                    &chat, "album-2",
+                ))
+            })
+            .expect("the third member's tile was drawn");
+        for _ in 0..2 {
+            frame_with(
+                &mut app,
+                &ctx,
+                vec![egui::Event::PointerMoved(tile.center())],
+            );
+        }
+        let bubble = crate::ui::conversation::bubble_id(&chat, "album-0");
+        let pos = ctx
+            .data(|data| data.get_temp::<egui::Rect>(bubble.with("forward-rect")))
+            .expect("the forward slot is published")
+            .center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(pos), press(true)],
+        );
+        frame_with(&mut app, &ctx, vec![press(false)]);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.selection, Some((chat, vec!["album-2".to_owned()])));
+    }
+
+    /// The context menu's Forward on any album tile forwards the whole album.
+    #[test]
+    fn album_context_menu_forward_selects_the_whole_album() {
+        let mut app = app();
+        media_album_sample(&mut app, true);
+        let chat = app.open_chat.clone().unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        render(&mut app, &ctx);
+        let tile = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(crate::ui::conversation::album_tile_id(
+                    &chat, "album-2",
+                ))
+            })
+            .expect("the third member's tile was drawn");
+        let press = |pressed| egui::Event::PointerButton {
+            pos: tile.center(),
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(tile.center()), press(true)],
+        );
+        frame_with(&mut app, &ctx, vec![press(false)]);
+        let forward = accessible_nodes(&mut app, &ctx, Vec::new())
+            .into_iter()
+            .find(|(label, _, _)| label == "Forward")
+            .expect("the menu offers Forward")
+            .2;
+        for pressed in [true, false] {
+            frame_with(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(forward),
+                    egui::Event::PointerButton {
+                        pos: forward,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        render(&mut app, &ctx);
+        assert_eq!(
+            app.dialog,
+            Some(Dialog::Forward {
+                chat,
+                messages: (0..4).map(|index| format!("album-{index}")).collect(),
+            })
+        );
+    }
+
+    /// The selection bar forwards the selected ids in order; the worker only
+    /// groups an album when the selection holds every member.
+    #[test]
+    fn selection_bar_forward_keeps_the_selected_ids_for_album_grouping() {
+        let forward = |selected: &[&str]| {
+            let mut app = app();
+            media_album_sample(&mut app, true);
+            let chat = app.open_chat.clone().unwrap();
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            app.attach(&ctx);
+            render(&mut app, &ctx);
+            app.actions
+                .push(crate::model::Action::SelectMessage(selected[0].to_owned()));
+            render(&mut app, &ctx);
+            for id in &selected[1..] {
+                app.actions
+                    .push(crate::model::Action::ToggleSelected((*id).to_owned()));
+                render(&mut app, &ctx);
+            }
+            let button = accessible_nodes(&mut app, &ctx, Vec::new())
+                .into_iter()
+                .find(|(label, role, _)| {
+                    label == "Forward…" && *role == egui::accesskit::Role::Button
+                })
+                .expect("the selection bar offers Forward…")
+                .2;
+            for pressed in [true, false] {
+                frame_with(
+                    &mut app,
+                    &ctx,
+                    vec![
+                        egui::Event::PointerMoved(button),
+                        egui::Event::PointerButton {
+                            pos: button,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            render(&mut app, &ctx);
+            (chat, app.dialog)
+        };
+        let (chat, partial) = forward(&["album-1", "album-3"]);
+        assert_eq!(
+            partial,
+            Some(Dialog::Forward {
+                chat: chat.clone(),
+                messages: vec!["album-1".to_owned(), "album-3".to_owned()],
+            })
+        );
+        let (chat, whole) = forward(&["album-0", "album-1", "album-2", "album-3"]);
+        assert_eq!(
+            whole,
+            Some(Dialog::Forward {
+                chat,
+                messages: (0..4).map(|index| format!("album-{index}")).collect(),
+            })
+        );
+    }
+
+    /// The image viewer's Forward keeps sending only the opened item.
+    #[test]
+    fn image_viewer_forward_keeps_sending_only_the_opened_member() {
+        let mut app = app();
+        media_album_sample(&mut app, true);
+        let chat = app.open_chat.clone().unwrap();
+        let (photo, _) = sample_files(&app);
+        let rows = &mut app.conversations.get_mut(&chat).unwrap().messages;
+        if let crate::model::Content::Image { media, .. } = &mut rows[2].content {
+            media.path = Some(photo.clone());
+        }
+        app.viewer_media = rows
+            .iter()
+            .flat_map(crate::model::MediaItem::of_message)
+            .collect();
+        app.viewer_media_chat = Some(chat.clone());
+        app.image_preview = Some(crate::image_preview::PreviewState::new(
+            Some(photo),
+            chat.clone(),
+            "album-2".to_owned(),
+        ));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        assert!(app.image_preview.is_some(), "the viewer is open");
+        let nodes = accessible_nodes(&mut app, &ctx, Vec::new());
+        let forward = nodes
+            .iter()
+            .find(|(label, _, _)| label == "Forward")
+            .unwrap_or_else(|| panic!("the viewer offers Forward: {nodes:?}"))
+            .2;
+        for pressed in [true, false] {
+            frame_with(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(forward),
+                    egui::Event::PointerButton {
+                        pos: forward,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        render(&mut app, &ctx);
+        assert_eq!(
+            app.dialog,
+            Some(Dialog::Forward {
+                chat,
+                messages: vec!["album-2".to_owned()],
+            })
+        );
     }
 
     /// The hover control is beside the bubble, so double-click reply and the
@@ -24815,7 +28160,8 @@ mod tests {
             false,
             100,
             Content::text("Double-click me"),
-        )];
+        )]
+        .into();
         let ctx = egui::Context::default();
         app.attach(&ctx);
         for _ in 0..3 {
@@ -27616,7 +30962,8 @@ mod tests {
             false,
             1_700_000_000,
             Content::text("A forgiving selection target"),
-        )];
+        )]
+        .into();
         let ctx = egui::Context::default();
         app.attach(&ctx);
         render(&mut app, &ctx);
@@ -28016,7 +31363,7 @@ mod tests {
             1_700_000_000,
             Content::text("https://example.com/"),
         );
-        app.conversations.get_mut(&chat).unwrap().messages = vec![row];
+        app.conversations.get_mut(&chat).unwrap().messages = vec![row].into();
         let ctx = egui::Context::default();
         app.attach(&ctx);
         app.backend.record_demo_commands();
@@ -28087,6 +31434,9 @@ mod tests {
                 Content::Text {
                     text: "Text below a card".into(),
                     preview: (kind == "preview").then(|| LinkPreview {
+                        image_sha256: None,
+                        video: false,
+                        image: None,
                         url: "https://example.com/selection-fixture".into(),
                         title: Some("Fixture preview".into()),
                         description: None,
@@ -28095,6 +31445,8 @@ mod tests {
             );
             if kind == "quote" {
                 row.quoted = Some(Quoted {
+                    announcement_reply: false,
+                    announcement_parent: None,
                     labelled: None,
                     chat: None,
                     id: "original".into(),
@@ -28113,7 +31465,8 @@ mod tests {
                     Content::text("Original text"),
                 ),
                 row,
-            ];
+            ]
+            .into();
             let ctx = egui::Context::default();
             app.attach(&ctx);
             for _ in 0..3 {
@@ -28180,7 +31533,8 @@ mod tests {
             message(&chat, "left", false, 100, Content::text("Left first")),
             message(&chat, "right", true, 200, Content::text("Right second")),
             message(&chat, "last", false, 300, Content::text("Left last")),
-        ];
+        ]
+        .into();
         let ctx = egui::Context::default();
         app.attach(&ctx);
         render(&mut app, &ctx);
@@ -28255,7 +31609,8 @@ mod tests {
         app.conversations.get_mut(&chat).unwrap().messages = vec![
             message(&chat, "text", false, 100, Content::text("Double-click me")),
             message(&chat, "gone", false, 200, Content::Revoked),
-        ];
+        ]
+        .into();
         let ctx = egui::Context::default();
         app.attach(&ctx);
         for _ in 0..3 {
@@ -28709,6 +32064,79 @@ mod tests {
         assert!(
             lines[0].starts_with("Pinned message 1 of 3: "),
             "it names the newest pin and the count: {lines:?}"
+        );
+    }
+
+    /// With no other pin to step to, that line has nothing to do, so it is
+    /// not a button.
+    #[test]
+    fn a_pin_without_its_message_says_so_on_the_line() {
+        use egui::accesskit::Role;
+        let line = |pins: usize| {
+            let mut app = app();
+            apply_flags(&mut app, Some("pinned-missing"));
+            let rows = app.chat_pins.get_mut(SAMPLES[0].id).unwrap();
+            rows.truncate(pins);
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            app.attach(&ctx);
+            render(&mut app, &ctx);
+            accessible_nodes(&mut app, &ctx, Vec::new())
+                .into_iter()
+                .filter(|(text, _, _)| text.starts_with("Pinned message "))
+                .map(|(text, role, _)| (text, role))
+                .collect::<Vec<_>>()
+        };
+        let says = |count: usize| {
+            format!("Pinned message 1 of {count}: This message is not stored on this computer")
+        };
+        assert_eq!(line(3), [(says(3), Role::Button)]);
+        assert_eq!(line(1), [(says(1), Role::Label)]);
+    }
+
+    /// A message from before this computer was linked was often pinned before
+    /// the first one stored here too. Its notice stays with that row, far up,
+    /// and does not move to the first row drawn.
+    #[test]
+    fn a_pin_notice_far_up_stays_with_its_row() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = app();
+        app.attach(&ctx);
+        let chat = app.open_chat.clone().unwrap();
+        let start = crate::util::now() - 10_000;
+        app.conversations.get_mut(&chat).unwrap().messages = (0..300)
+            .map(|n| {
+                crate::archive::tests::message(&chat, &format!("row{n}"), start + n * 10, false)
+            })
+            .collect();
+        app.chat_pins.insert(
+            chat.clone(),
+            vec![crate::archive::Pinned {
+                chat: chat.clone(),
+                id: "not-stored".into(),
+                pinned_at: start - 60,
+                expires_at: i64::MAX,
+                stored: false,
+                text: String::new(),
+                from_me: false,
+                sent_at: 0,
+                pinner: crate::archive::Pinner::here(),
+            }],
+        );
+        app.unread_divider = None;
+        app.scroll_to_bottom = true;
+        render(&mut app, &ctx);
+        let labels: Vec<String> = accessible_nodes(&mut app, &ctx, Vec::new())
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert!(labels.iter().any(|text| text.contains("message row299")));
+        assert!(
+            !labels
+                .iter()
+                .any(|text| text.contains("You pinned a message")),
+            "{labels:?}"
         );
     }
 
@@ -29441,6 +32869,8 @@ mod tests {
                 Content::text("See you there"),
             );
             reply.quoted = Some(Quoted {
+                announcement_reply: false,
+                announcement_parent: None,
                 labelled: Some(original.content.labelled()),
                 chat: Some(group.into()),
                 id: original.id,
@@ -29453,7 +32883,7 @@ mod tests {
             app.conversations.insert(
                 chat.clone(),
                 crate::app::Conversation {
-                    messages: vec![reply],
+                    messages: vec![reply].into(),
                     requested: true,
                     complete: true,
                     ..Default::default()
@@ -30167,7 +33597,7 @@ mod tests {
             Content::text("A synthetic message"),
         );
         row.sender = sender.into();
-        app.conversations.get_mut(&group).unwrap().messages = vec![row];
+        app.conversations.get_mut(&group).unwrap().messages = vec![row].into();
         app.open_chat = Some(group.clone());
         app.settings.show_shortcut_hints = false;
         app.focus_composer = true;
@@ -30827,7 +34257,7 @@ mod tests {
         let pos = nodes
             .into_iter()
             .find(|(label, role, _)| {
-                label == "How to make a theme" && *role == egui::accesskit::Role::Button
+                label == "Theme guide" && *role == egui::accesskit::Role::Button
             })
             .map(|(_, _, centre)| centre)
             .expect("the guide button is on the Settings page");
@@ -31182,6 +34612,91 @@ mod tests {
         }
     }
 
+    /// A selection dragged down out of the composer, past the window's foot
+    /// where the platform reports the pointer gone, keeps scrolling the draft
+    /// while the button is held still, and selects what scrolls past.
+    #[test]
+    fn a_selection_held_below_the_composer_scrolls_the_draft() {
+        let mut app = app();
+        app.composer = (1..=80)
+            .map(|n| format!("Synthetic line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        for _ in 0..3 {
+            frame_with(&mut app, &ctx, Vec::new());
+        }
+        let text = |ctx: &egui::Context| {
+            ctx.data(|data| {
+                data.get_temp::<egui::Rect>(crate::ui::conversation::composer_text_id())
+            })
+            .expect("the composer's text is drawn")
+        };
+        let field = text(&ctx);
+        let start = egui::pos2(field.center().x, field.top() + 10.0);
+        let press = egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let below = egui::pos2(start.x, 900.0);
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(start), press],
+        );
+        frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(below)]);
+        frame_with(&mut app, &ctx, vec![egui::Event::PointerGone]);
+        let cursor = |ctx: &egui::Context| {
+            egui::TextEdit::load_state(ctx, egui::Id::unique("composer-text"))
+                .and_then(|state| state.cursor.char_range())
+                .expect("a selection")
+        };
+        let held = cursor(&ctx).primary.index.0;
+        let before = text(&ctx).top();
+        // Held still: no pointer events at all.
+        for _ in 0..30 {
+            frame_with(&mut app, &ctx, Vec::new());
+        }
+        let scrolled = before - text(&ctx).top();
+        assert!(
+            scrolled > 60.0,
+            "the draft scrolled under the held selection: {scrolled}"
+        );
+        let range = cursor(&ctx);
+        assert!(
+            range.primary.index.0 > held && range.secondary.index.0 < held,
+            "the selection grew with the scroll: {held} then {range:?}"
+        );
+        // Letting go outside lands on the draft, and the scrolling stops.
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos: below,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        // A reveal egui started may still glide to its end.
+        for _ in 0..30 {
+            frame_with(&mut app, &ctx, Vec::new());
+        }
+        let released = text(&ctx).top();
+        for _ in 0..10 {
+            frame_with(&mut app, &ctx, Vec::new());
+        }
+        assert!(
+            (text(&ctx).top() - released).abs() < 0.5,
+            "nothing scrolls once the button is up"
+        );
+        assert_eq!(app.composer.lines().count(), 80, "the draft is untouched");
+    }
+
     /// The send button sits evenly in the field's rounded end: as far from
     /// its right edge as from its top and bottom.
     #[test]
@@ -31312,8 +34827,8 @@ mod tests {
             (id, ctx.read_response(id).unwrap().rect.center())
         };
         // Row 0 sends files, row 1 takes a photo, row 2 documents, row 3
-        // sends a location, row 4 sends a contact, row 5 creates a poll.
-        for row in [0.0, 1.0, 2.0, 3.0, 4.0, 5.0] {
+        // sends a location, row 4 creates an event, row 5 a contact, row 6 a poll.
+        for row in [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0] {
             let mut app = app();
             app.settings.show_shortcut_hints = false;
             let chat = app.open_chat.clone().unwrap();
@@ -31333,7 +34848,7 @@ mod tests {
             );
             let item = egui::pos2(
                 menu.center().x,
-                menu.top() + menu.height() * (1.0 + 2.0 * row) / 12.0,
+                menu.top() + menu.height() * (1.0 + 2.0 * row) / 14.0,
             );
             click(&mut app, &ctx, item);
             assert!(
@@ -31362,6 +34877,8 @@ mod tests {
                 assert_eq!(picked, None);
                 assert_eq!(app.dialog, Some(crate::model::Dialog::SendLocation(chat)));
             } else if row == 4.0 {
+                assert_eq!(app.dialog, Some(crate::model::Dialog::CreateEvent(chat)));
+            } else if row == 5.0 {
                 assert_eq!(picked, None);
                 assert_eq!(app.dialog, Some(crate::model::Dialog::SendContact(chat)));
             } else {
@@ -31530,7 +35047,7 @@ mod tests {
             .messages
             .iter()
             .rev()
-            .find(|message| message.from_me && matches!(message.content, Content::Text { .. }))
+            .find(|message| message.from_me && message.content.editable_text().is_some())
             .map(|message| message.id.clone())
             .expect("an own editable message");
         app.actions.push(crate::model::Action::SendFiles(vec![
@@ -31628,6 +35145,33 @@ mod tests {
         assert_eq!(count, 1, "exactly one focus border");
     }
 
+    fn chip_scroll_stop(stop: crate::ui::focus::Stop) -> bool {
+        use crate::ui::focus::Stop;
+        matches!(
+            stop,
+            Stop::FilterScrollLeft
+                | Stop::FilterScrollRight
+                | Stop::LabelScrollLeft
+                | Stop::LabelScrollRight
+        )
+    }
+
+    // Revealing the focused chip can exchange one edge arrow for the other.
+    // Visit those stops as they appear, then check the next persistent control.
+    fn tab_to_persistent_control(app: &mut App, ctx: &egui::Context, modifiers: egui::Modifiers) {
+        let mut visited = Vec::new();
+        loop {
+            frame_sized(app, ctx, 780.0, vec![key(egui::Key::Tab, modifiers)]);
+            let Some(stop) = focused_stop(ctx).filter(|stop| chip_scroll_stop(*stop)) else {
+                return;
+            };
+            assert!(!visited.contains(&stop), "Tab cycled among scroll arrows");
+            visited.push(stop);
+            let shapes = frame_sized(app, ctx, 780.0, Vec::new());
+            assert_single_focus_border(app, ctx, &shapes);
+        }
+    }
+
     #[test]
     fn main_tab_cycle_skips_rich_messages_and_chat_rows_in_both_directions() {
         use crate::ui::focus::Stop;
@@ -31689,6 +35233,7 @@ mod tests {
                 Stop::Messages,
                 Stop::Chats,
                 Stop::Calls,
+                Stop::GroupsTab,
                 Stop::Updates,
                 Stop::Communities,
                 Stop::Starred,
@@ -31710,6 +35255,7 @@ mod tests {
                 crate::ui::focus::stops(&ctx)
                     .iter()
                     .map(|(stop, _)| *stop)
+                    .filter(|stop| !chip_scroll_stop(*stop))
                     .collect::<Vec<_>>(),
                 expected
             );
@@ -31726,7 +35272,7 @@ mod tests {
                     } else {
                         egui::Modifiers::NONE
                     };
-                    frame_sized(&mut app, &ctx, 780.0, vec![key(egui::Key::Tab, modifiers)]);
+                    tab_to_persistent_control(&mut app, &ctx, modifiers);
                     let shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
                     let index = if backwards {
                         (expected.len() - step % expected.len()) % expected.len()
@@ -31759,7 +35305,7 @@ mod tests {
                 (egui::Modifiers::SHIFT, Stop::Channels),
             ] {
                 ctx.memory_mut(|memory| memory.request_focus(row));
-                frame_sized(&mut app, &ctx, 780.0, vec![key(egui::Key::Tab, modifiers)]);
+                tab_to_persistent_control(&mut app, &ctx, modifiers);
                 assert_eq!(focused_stop(&ctx), Some(expected_stop));
             }
         }
@@ -31782,7 +35328,10 @@ mod tests {
             let ctx = egui::Context::default();
             app.attach(&ctx);
             render(&mut app, &ctx);
-            let controls = crate::ui::focus::stops(&ctx);
+            let controls: Vec<_> = crate::ui::focus::stops(&ctx)
+                .into_iter()
+                .filter(|(stop, _)| !chip_scroll_stop(*stop))
+                .collect();
             assert!(!controls.is_empty());
             assert_eq!(
                 controls.iter().any(|(stop, _)| *stop == Stop::Composer),
@@ -31808,6 +35357,7 @@ mod tests {
                         Stop::Messages,
                         Stop::Chats,
                         Stop::Calls,
+                        Stop::GroupsTab,
                         Stop::Updates,
                         Stop::Communities,
                         Stop::Starred,
@@ -31827,7 +35377,7 @@ mod tests {
                     } else {
                         egui::Modifiers::NONE
                     };
-                    frame_sized(&mut app, &ctx, 780.0, vec![key(egui::Key::Tab, modifiers)]);
+                    tab_to_persistent_control(&mut app, &ctx, modifiers);
                     let index = if backwards {
                         (controls.len() - step % controls.len()) % controls.len()
                     } else {
@@ -32384,7 +35934,7 @@ mod tests {
                 )
             })
             .collect();
-        app.conversations.entry(chat).or_default().messages = rows;
+        app.conversations.entry(chat).or_default().messages = rows.into();
 
         render(&mut app, &ctx);
 
@@ -32428,7 +35978,7 @@ mod tests {
                 row
             })
             .collect();
-        app.conversations.entry(chat.clone()).or_default().messages = rows;
+        app.conversations.entry(chat.clone()).or_default().messages = rows.into();
 
         render(&mut app, &ctx);
 
@@ -32447,8 +35997,157 @@ mod tests {
         );
     }
 
-    /// A video sent before ZapFast made thumbnails has none. With its file
-    /// here it still shows as a video; only without either is it a file card.
+    #[test]
+    fn captionless_video_metadata_stays_clear_of_playback_controls() {
+        let mut app = app();
+        apply_flags(&mut app, Some("video-preview"));
+        let media = app.conversations.get_mut(SAMPLES[0].id).unwrap().messages[0]
+            .content
+            .media_mut()
+            .unwrap();
+        media.width = Some(120);
+        media.height = Some(90);
+        let path = media.path.clone().unwrap();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let video_id =
+            crate::ui::conversation::bubble_id(SAMPLES[0].id, "tiktok-video").with("video");
+        let has_play_disc = |shapes: &[egui::epaint::ClippedShape]| {
+            let rect = ctx
+                .data(|data| data.get_temp::<egui::Rect>(video_id))
+                .unwrap();
+            shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Circle(circle)
+                if circle.center == rect.center() && circle.radius == 24.0)
+            })
+        };
+        render(&mut app, &ctx);
+        assert!(has_play_disc(&frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            Vec::new()
+        )));
+        for _ in 0..2 {
+            app.actions.push(crate::model::Action::PlayVideo {
+                message: "tiktok-video".into(),
+                path: path.clone(),
+            });
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            frame_sized(&mut app, &ctx, 780.0, Vec::new());
+            if app
+                .video
+                .status("tiktok-video")
+                .is_some_and(|status| status.state == crate::video::State::Paused)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the synthetic video did not pause"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!has_play_disc(&frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            Vec::new()
+        )));
+        let rect = |id| ctx.data(|data| data.get_temp::<egui::Rect>(id)).unwrap();
+        let video = rect(video_id);
+        assert_eq!(video.size(), egui::vec2(120.0, 90.0));
+        let clock = rect(crate::ui::conversation::footer_id(
+            SAMPLES[0].id,
+            "tiktok-video",
+        ));
+        let button = rect(egui::Id::unique(("video-window", "tiktok-video")));
+        assert!(video.contains_rect(clock));
+        assert!(
+            clock.bottom() <= button.top(),
+            "timestamp overlaps the playback controls"
+        );
+    }
+
+    #[test]
+    fn a_downloaded_video_replaces_its_inline_thumbnail_with_a_decoded_poster() {
+        fn paints(shape: &egui::Shape, ctx: &egui::Context, name: &str) -> usize {
+            match shape {
+                egui::Shape::Mesh(mesh) => usize::from(
+                    ctx.tex_manager()
+                        .read()
+                        .meta(mesh.texture_id)
+                        .is_some_and(|meta| meta.name == name && meta.resolution[0] >= 240),
+                ),
+                egui::Shape::Rect(rect) => usize::from(rect.brush.as_ref().is_some_and(|brush| {
+                    ctx.tex_manager()
+                        .read()
+                        .meta(brush.fill_texture_id)
+                        .is_some_and(|meta| meta.name == name && meta.resolution[0] >= 240)
+                })),
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().map(|shape| paints(shape, ctx, name)).sum()
+                }
+                _ => 0,
+            }
+        }
+        for thumbnail in [None, Some(sample_thumbnail(1))] {
+            for album in [false, true] {
+                let mut app = app();
+                forwarded_video_sample(&mut app, true);
+                let row = &mut app.conversations.get_mut(SAMPLES[0].id).unwrap().messages[0];
+                row.thumbnail = thumbnail.clone();
+                let name = row
+                    .content
+                    .media()
+                    .unwrap()
+                    .path
+                    .as_ref()
+                    .unwrap()
+                    .display()
+                    .to_string();
+                if album {
+                    row.content.media_mut().unwrap().album = Some("video-poster-fixture".into());
+                    let mut sibling = row.clone();
+                    sibling.id = "second-video".into();
+                    sibling.timestamp += 1;
+                    app.conversations
+                        .get_mut(SAMPLES[0].id)
+                        .unwrap()
+                        .messages
+                        .push(sibling);
+                }
+                let ctx = egui::Context::default();
+                app.attach(&ctx);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    let shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
+                    if shapes
+                        .iter()
+                        .map(|shape| paints(&shape.shape, &ctx, &name))
+                        .sum::<usize>()
+                        == if album { 2 } else { 1 }
+                    {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the downloaded frame never replaced the blurry inline JPEG, album={album}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(
+                    app.video.status("tiktok-video").is_none(),
+                    "loading a poster must not start playback"
+                );
+            }
+        }
+    }
+
+    /// A forwarded video keeps its poster layout even when the message has
+    /// no inline thumbnail and its file has not downloaded yet.
     #[test]
     fn a_video_without_a_thumbnail_shows_from_its_file() {
         fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -32486,10 +36185,160 @@ mod tests {
         let rows = &mut app.conversations.get_mut(chat).unwrap().messages;
         if let Content::Video { media, .. } = &mut rows[0].content {
             media.path = None;
+            media.width = Some(360);
+            media.height = Some(640);
         }
+        rows[0].forwarded = true;
         assert!(
-            card(&drawn(&mut app, &ctx)),
-            "without a thumbnail or a file it is a card to download"
+            !card(&drawn(&mut app, &ctx)),
+            "a missing thumbnail still shows a portrait video, not a file card"
+        );
+        let rect = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(
+                    crate::ui::conversation::bubble_id(chat, "demo-video").with("rect"),
+                )
+            })
+            .expect("the video bubble");
+        assert!(rect.height() > 300.0, "portrait video layout: {rect:?}");
+    }
+
+    #[test]
+    fn preview_samples_refresh_the_sidebar() {
+        for page in [
+            "social-previews",
+            "instagram-post-preview",
+            "tiktok-video",
+            "tiktok-video-ready",
+            "video-preview",
+        ] {
+            let mut app = app();
+            apply_flags(&mut app, Some(page));
+            let row = app.conversations[SAMPLES[0].id].messages.last().unwrap();
+            let chat = app
+                .chats
+                .iter()
+                .find(|chat| chat.id == SAMPLES[0].id)
+                .unwrap();
+            assert_eq!(chat.last_activity, row.timestamp, "{page}");
+            assert_eq!(chat.last.as_ref().unwrap().summary, row.summary(), "{page}");
+        }
+    }
+
+    #[test]
+    fn the_failed_article_preview_retries_from_the_message_menu() {
+        use crate::model::MediaState;
+
+        fn picture(app: &App) -> &Media {
+            app.conversations[SAMPLES[0].id].messages[0]
+                .content
+                .media()
+                .unwrap()
+        }
+
+        let mut app = app();
+        apply_flags(&mut app, Some("article-preview-failed"));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        assert!(matches!(picture(&app).state, MediaState::Failed(_)));
+        open_menu_by_keys(&mut app, &ctx);
+        choose_menu_item(&mut app, &ctx, "Download");
+        assert!(matches!(picture(&app).state, MediaState::Downloading));
+        tour::respond(&mut app);
+        render(&mut app, &ctx);
+        let saved = picture(&app);
+        assert!(matches!(saved.state, MediaState::Idle));
+        assert_eq!(
+            std::fs::read(saved.path.as_ref().unwrap()).unwrap(),
+            stock::DUSK.bytes
+        );
+    }
+
+    #[test]
+    fn a_forwarded_video_without_a_thumbnail_downloads_then_plays_from_its_play_button() {
+        {
+            let mut automatic = app();
+            forwarded_video_sample(&mut automatic, false);
+            automatic.account_mut().settings.auto_download = true;
+            automatic.backend.record_demo_commands();
+            let ctx = egui::Context::default();
+            automatic.attach(&ctx);
+            render(&mut automatic, &ctx);
+            assert_eq!(
+                automatic
+                    .backend
+                    .take_demo_commands()
+                    .iter()
+                    .filter(|command| matches!(
+                        command,
+                        crate::backend::Command::Download { manual: false, .. }
+                    ))
+                    .count(),
+                1,
+                "a visible thumbnail-less video automatically downloads once"
+            );
+        }
+        let mut app = app();
+        forwarded_video_sample(&mut app, false);
+        app.backend.record_demo_commands();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        assert!(
+            app.backend
+                .take_demo_commands()
+                .iter()
+                .all(|command| !matches!(command, crate::backend::Command::Download { .. })),
+            "automatic downloads are disabled"
+        );
+        let rect = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(
+                    crate::ui::conversation::bubble_id(SAMPLES[0].id, "tiktok-video").with("video"),
+                )
+            })
+            .expect("the video has a play target before any thumbnail arrives");
+        assert!(rect.height() > rect.width());
+        for pressed in [true, false] {
+            frame_with(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(rect.center()),
+                    egui::Event::PointerButton {
+                        pos: rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let commands = app.backend.take_demo_commands();
+        assert_eq!(commands.iter().filter(|command| matches!(command,
+            crate::backend::Command::Download { message, manual: true, .. } if message == "tiktok-video"
+        )).count(), 1, "the play button downloads the video once");
+        let path = stock::save(
+            &app.dirs.media_cache_dir(),
+            "recovered-portrait.mp4",
+            stock::PORTRAIT_VIDEO,
+        );
+        let (backend, events) = crate::backend::Backend::detached();
+        app.backend = backend;
+        events
+            .send(crate::backend::Event::Media {
+                card: None,
+                chat: SAMPLES[0].id.into(),
+                message: "tiktok-video".into(),
+                result: Ok(path),
+            })
+            .unwrap();
+        render(&mut app, &ctx);
+        assert_eq!(
+            app.video.message(),
+            Some("tiktok-video"),
+            "the requested video starts when its download completes"
         );
     }
 
@@ -33244,7 +37093,7 @@ mod long_chat_tests {
             (150.0..650.0).contains(&y),
             "the message is near the middle: {y}"
         );
-        for _ in 0..5 {
+        for _ in 0..24 {
             frame(&mut app, &ctx, Vec::new());
         }
         let later = painted_rows(&frame(&mut app, &ctx, Vec::new()));
@@ -33253,6 +37102,42 @@ mod long_chat_tests {
             Some(&y),
             "the message stays where it landed"
         );
+    }
+
+    #[test]
+    fn scrolling_after_a_jump_cancels_the_late_correction() {
+        let (mut app, ctx, chat, _clock) = long_chat();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, Vec::new());
+        }
+        app.actions.push(Action::OpenMessage {
+            chat,
+            message: "long-40".into(),
+        });
+        for _ in 0..4 {
+            frame(&mut app, &ctx, Vec::new());
+        }
+        assert!(
+            app.jump_highlight
+                .as_ref()
+                .unwrap()
+                .recenter_frame
+                .is_some()
+        );
+        frame(&mut app, &ctx, wheel(120.0));
+        assert!(
+            app.jump_highlight
+                .as_ref()
+                .unwrap()
+                .recenter_frame
+                .is_none()
+        );
+        let moved = painted_rows(&frame(&mut app, &ctx, Vec::new()));
+        for _ in 0..24 {
+            frame(&mut app, &ctx, Vec::new());
+        }
+        let settled = painted_rows(&frame(&mut app, &ctx, Vec::new()));
+        assert_eq!(settled.get(&40), Some(&moved[&40]));
     }
 
     /// One frame of a trackpad gesture at `pos`: several small steps, which
@@ -33689,7 +37574,11 @@ mod bubble_detail_tests {
     /// at a control's height once made it twice that (#830).
     #[test]
     fn the_typing_bubble_is_as_short_as_a_message() {
-        for (flags, chat) in [("typers", SAMPLES[1].id), ("voice-presence", SAMPLES[0].id)] {
+        for (flags, chat, padding) in [
+            ("typers", SAMPLES[1].id, 10.0),
+            ("voice-presence", SAMPLES[0].id, 10.0),
+            ("typers,amoled", SAMPLES[1].id, 16.0),
+        ] {
             let mut app = app();
             apply_flags(&mut app, Some(flags));
             let ctx = egui::Context::default();
@@ -33703,7 +37592,7 @@ mod bubble_detail_tests {
                 ))
             });
             assert!(
-                (bubble.height() - (line + 10.0)).abs() < 0.5,
+                (bubble.height() - (line + padding)).abs() < 0.5,
                 "{flags}: {bubble:?}, a line is {line}"
             );
         }
@@ -33912,11 +37801,35 @@ mod bubble_detail_tests {
                             );
                             if let Some(chip) = chip {
                                 assert!(frame.contains_rect(chip), "speed control fits in bubble");
+                                let more = rect(&ctx, bubble.with("audio-controls")).unwrap();
+                                assert!(frame.contains_rect(more));
+                                assert!(more.left() >= chip.right());
                             }
                             assert_eq!(rect(&ctx, bubble.with("forwarded")).is_some(), forwarded);
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn forwarded_group_messages_repeat_the_sender_above_the_forwarded_label() {
+        for theme in ["", ",light", ",messages", ",messages-light"] {
+            for width in [560.0, 1180.0] {
+                let mut app = app();
+                apply_flags(&mut app, Some(&format!("forwarded-group{theme}")));
+                let ctx = egui::Context::default();
+                app.attach(&ctx);
+                frames(&mut app, &ctx, egui::vec2(width, 780.0));
+                let bubble = crate::ui::conversation::bubble_id(FAMILY, "photos-in");
+                let sender = rect(&ctx, bubble.with("sender"))
+                    .expect("the forwarded message names its sender");
+                let label = rect(&ctx, bubble.with("forwarded")).expect("forwarded label");
+                assert!(
+                    sender.bottom() <= label.top(),
+                    "the sender is above Forwarded"
+                );
             }
         }
     }
@@ -34073,8 +37986,10 @@ mod bubble_detail_tests {
             "a draft reads on one line: {texts:?}"
         );
         assert_eq!(
-            app.draft_preview(SAMPLES[2].id).as_deref(),
-            Some("Sounds good, see you at the station")
+            app.draft_preview(SAMPLES[2].id),
+            Some(crate::app::DraftPreview::Text(
+                "Sounds good, see you at the station".into()
+            ))
         );
         assert_eq!(
             app.draft_preview(SAMPLES[0].id),
@@ -34165,7 +38080,7 @@ mod bubble_detail_tests {
 /// one control that does end it.
 #[cfg(test)]
 mod call_surface_tests {
-    use super::tests::{app, frame_with};
+    use super::tests::{app, frame_with, render_sized};
     use super::*;
     use crate::model::Action;
 
@@ -34189,9 +38104,52 @@ mod call_surface_tests {
         (app, ctx)
     }
 
+    #[test]
+    fn history_recovery_keeps_progress_and_cancel_visible_beside_the_transcript() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        ctx.enable_accesskit();
+        let chat = app.open_chat.clone().unwrap();
+        let conversation = app.conversations.get_mut(&chat).unwrap();
+        conversation.recovering_history = true;
+        conversation.recovered_pages = 3;
+        let screen = labels(&mut app, &ctx);
+        assert!(screen.contains(&"Cancel".to_owned()));
+        fn has_progress(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text().contains("3 batches received"),
+                egui::Shape::Vec(shapes) => shapes.iter().any(has_progress),
+                _ => false,
+            }
+        }
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1180.0, 780.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.frame_ui(ui),
+        );
+        output.textures_delta.clear();
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| has_progress(&clipped.shape))
+        );
+    }
+
     /// The labels one frame publishes to a screen reader, after the surface has settled.
     fn labels(app: &mut App, ctx: &egui::Context) -> Vec<String> {
-        labelled(app, ctx)
+        labels_sized(app, ctx, egui::vec2(1180.0, 780.0))
+    }
+
+    /// The labels one frame of a window `size` points big publishes.
+    fn labels_sized(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> Vec<String> {
+        labelled_sized(app, ctx, size)
             .into_iter()
             .map(|(label, _)| label)
             .collect()
@@ -34199,14 +38157,16 @@ mod call_surface_tests {
 
     /// The labels one frame publishes, with whether each control is disabled.
     fn labelled(app: &mut App, ctx: &egui::Context) -> Vec<(String, bool)> {
+        labelled_sized(app, ctx, egui::vec2(1180.0, 780.0))
+    }
+
+    /// The labels one frame of a window `size` points big publishes.
+    fn labelled_sized(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> Vec<(String, bool)> {
         let mut labels = Vec::new();
         for _ in 0..3 {
             let mut output = ctx.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1180.0, 780.0),
-                    )),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                     ..Default::default()
                 },
                 |ui| {
@@ -34638,6 +38598,69 @@ mod call_surface_tests {
         );
     }
 
+    /// A blocked chat's folded header keeps its voice and video calls out of
+    /// More, as the unfolded header does.
+    #[test]
+    fn a_blocked_chats_folded_header_offers_no_calls() {
+        let mut app = app();
+        let person = SAMPLES[0].id.to_owned();
+        app.blocklist.ids = Some([person.clone()].into());
+        app.open_chat = Some(person.clone());
+        app.open_header_menu = Some(person);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        let shown = labels_sized(&mut app, &ctx, egui::vec2(320.0, 780.0));
+        assert!(
+            shown.contains(&"Select messages".to_owned()),
+            "the header's More menu is open: {shown:?}"
+        );
+        for absent in ["Voice call", "Video call"] {
+            assert!(
+                !shown.contains(&absent.to_owned()),
+                "{absent} is not offered for a blocked chat: {shown:?}"
+            );
+        }
+    }
+
+    /// A narrow macOS header keeps a live call's Hang up, Back and More,
+    /// and folds Search into More instead of letting the name glass run
+    /// under Back.
+    #[test]
+    fn a_narrow_macos_call_header_keeps_the_name_glass_clear_of_back() {
+        let mut app = app();
+        apply_flags(&mut app, Some("call-active"));
+        app.call_surface_hidden = true;
+        app.open_chat = Some(SAMPLES[0].id.to_owned());
+        app.settings.theme = ThemeChoice::Messages;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::preview_macos(&ctx);
+        app.attach(&ctx);
+        render_sized(&mut app, &ctx, egui::vec2(360.0, 780.0));
+        let pill = ctx
+            .data(|data| data.get_temp::<egui::Rect>(crate::ui::conversation::name_pill_id()))
+            .expect("the name glass");
+        let back = ctx
+            .data(|data| data.get_temp::<egui::Rect>(crate::ui::conversation::back_button_id()))
+            .expect("the narrow header's Back");
+        assert!(
+            pill.left() > back.right() + 3.0,
+            "the name glass starts at {} and Back's glass ends at {}",
+            pill.left(),
+            back.right() + 3.0
+        );
+        let shown = labels_sized(&mut app, &ctx, egui::vec2(360.0, 780.0));
+        assert!(
+            shown.contains(&"Hang up".to_owned()),
+            "the live call keeps its Hang up: {shown:?}"
+        );
+        assert!(
+            !shown.contains(&"Search messages (Ctrl+F)".to_owned()),
+            "Search folds into More: {shown:?}"
+        );
+    }
+
     /// With group calls off, a group's header has no call buttons, and a person's keeps them.
     #[test]
     fn with_group_calls_off_a_groups_header_offers_no_calls() {
@@ -34928,6 +38951,79 @@ mod call_preview_tests {
         for (id, kept) in &screen.call_member_textures {
             let uv = pictures[&kept.texture.id()];
             assert!(uv.left() < uv.right(), "{id} as sent: {uv:?}");
+        }
+    }
+}
+
+/// A shared screen is shown whole, never cropped as a camera is.
+#[cfg(test)]
+mod screen_share_tests {
+    use super::tests::app;
+    use super::*;
+
+    /// A group member's camera fills their tile, cropped; the same member sharing their screen
+    /// has the whole picture in it, and the plate says so.
+    #[test]
+    fn a_shared_screen_is_painted_whole_in_a_group_tile() {
+        let ctx = egui::Context::default();
+        let mut screen = app();
+        group_call_sample(&mut screen, false, true);
+        screen.attach(&ctx);
+        super::tests::render(&mut screen, &ctx);
+        let share = |screen: &mut App| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1180.0, 780.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let ctx = ui.ctx().clone();
+                    screen.background_frame(&ctx);
+                    screen.frame_ui(ui);
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(shape) => shape
+                        .brush
+                        .as_ref()
+                        .map(|brush| (brush.fill_texture_id, brush.uv)),
+                    _ => None,
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let cropped = share(&mut screen);
+        let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        assert!(
+            cropped.values().any(|uv| *uv != whole),
+            "a camera is cropped to its tile"
+        );
+
+        // Each member in turn shares: their picture is then the whole one.
+        let ids: Vec<String> = screen
+            .call
+            .as_ref()
+            .and_then(|call| call.group.as_ref())
+            .map(|group| group.participants.iter().map(|p| p.id.clone()).collect())
+            .unwrap();
+        for id in ids {
+            if !screen.call_member_frames.contains_key(&id) {
+                continue;
+            }
+            if let Some(group) = screen.call.as_mut().and_then(|call| call.group.as_mut()) {
+                for person in &mut group.participants {
+                    person.screen = person.id == id;
+                }
+            }
+            let pictures = share(&mut screen);
+            let texture = screen.call_member_textures[&id].texture.id();
+            assert_eq!(pictures[&texture], whole, "{id} shows the whole screen");
         }
     }
 }
@@ -35525,6 +39621,7 @@ mod rail_tests {
                     let mut expected = vec![
                         Stop::Chats,
                         Stop::Calls,
+                        Stop::GroupsTab,
                         Stop::Updates,
                         Stop::Starred,
                         Stop::Archived,

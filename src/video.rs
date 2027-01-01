@@ -8,7 +8,7 @@
 //! it, and rodio plays it; its position steers the clock while it lasts. Other codecs
 //! are reported so the video can open in the system player instead.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -22,10 +22,15 @@ use crate::backend::Waker;
 
 /// Longest side of a decoded frame in pixels: about twice the widest bubble.
 const MAX_SIDE: u32 = 720;
+/// Automatic starts remembered, so a video seen again is not started again
+/// by itself. Far more than one run shows; the oldest is forgotten.
+const AUTO_STARTED_REMEMBERED: usize = 256;
 /// Longest side of a frame while the video covers the window.
 const EXPANDED_SIDE: u32 = 1920;
 /// Frames decoded ahead of the clock.
 const AHEAD: usize = 4;
+/// The decoder thread whose panics are handled by its own `catch_unwind`.
+pub const DECODE_THREAD_NAME: &str = "video-decode";
 /// How far the clock may drift from the sound before it follows it.
 const DRIFT: Duration = Duration::from_millis(60);
 /// How far ahead of the clock a decoder at another size starts, so its
@@ -272,7 +277,7 @@ fn queue_sound(sink: &rodio::Player, track: AacTrack, speed: f32) {
 impl Sound {
     /// Opens the file's sound, paused at `from`. A video without a sound
     /// track, or a computer without an output device, plays silently.
-    fn open(path: &Path, from: Duration, muted: bool, speed: f32) -> Option<Self> {
+    fn open(path: &Path, from: Duration, volume: f32, speed: f32) -> Option<Self> {
         let decoder = sound_decoder(path, from)?;
         let device = match crate::audio::open_output(None) {
             Ok(device) => device,
@@ -283,7 +288,7 @@ impl Sound {
         };
         let sink = rodio::Player::connect_new(device.mixer());
         sink.pause();
-        sink.set_volume(if muted { 0.0 } else { 1.0 });
+        sink.set_volume(volume);
         queue_sound(&sink, decoder, speed);
         Some(Self {
             device,
@@ -296,10 +301,10 @@ impl Sound {
     /// Queues the sound again from `from` at `speed`, paused. A fresh player
     /// keeps the seek off the audio thread, which `Player::try_seek` would
     /// wait for.
-    fn restart(&mut self, path: &Path, from: Duration, muted: bool, speed: f32) {
+    fn restart(&mut self, path: &Path, from: Duration, volume: f32, speed: f32) {
         let sink = rodio::Player::connect_new(self.device.mixer());
         sink.pause();
-        sink.set_volume(if muted { 0.0 } else { 1.0 });
+        sink.set_volume(volume);
         if let Some(decoder) = sound_decoder(path, from) {
             queue_sound(&sink, decoder, speed);
         }
@@ -320,12 +325,31 @@ fn sound_position(base: Duration, played: Duration, factor: f32) -> Duration {
     base + played.mul_f32(factor)
 }
 
+type Mp4File = mp4::Mp4Reader<std::io::BufReader<std::fs::File>>;
+
+/// Opens `path` as an MP4 and returns the reader with its first audio track's
+/// id and formatted codec name, or `None` when the file is unreadable or has no
+/// sound track.
+fn open_audio_track(path: &Path) -> Option<(Mp4File, u32, String)> {
+    let file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size).ok()?;
+    let (track_id, codec) = {
+        let track = mp4
+            .tracks()
+            .values()
+            .find(|track| track.track_type().ok() == Some(mp4::TrackType::Audio))?;
+        (track.track_id(), format_sound_codec(track))
+    };
+    Some((mp4, track_id, codec))
+}
+
 fn sound_decoder(path: &Path, from: Duration) -> Option<AacTrack> {
     // A video without a sound track stays quiet without a word. A sound
     // track that does not open, such as HE-AAC, is worth naming when a
     // video plays silently.
-    let (mp4, track, codec) = sound_track(path)?;
-    match AacTrack::open(mp4, track, from) {
+    let (mp4, track_id, codec) = open_audio_track(path)?;
+    match AacTrack::open(mp4, track_id, from) {
         Ok(track) => Some(track),
         Err(error) => {
             log::debug!("video plays without sound: its {codec} track did not open: {error}");
@@ -333,8 +357,6 @@ fn sound_decoder(path: &Path, from: Duration) -> Option<AacTrack> {
         }
     }
 }
-
-type Mp4File = mp4::Mp4Reader<std::io::BufReader<std::fs::File>>;
 
 /// The MP4's AAC sound track, read with `mp4` and decoded with symphonia's
 /// AAC decoder. rodio's own MP4 reader (symphonia 0.5's isomp4) refuses the
@@ -359,10 +381,10 @@ struct AacTrack {
 }
 
 impl AacTrack {
-    fn open(mp4: Mp4File, track: u32, from: Duration) -> Result<Self, String> {
+    fn open(mp4: Mp4File, track_id: u32, from: Duration) -> Result<Self, String> {
         use symphonia::core::codecs::{CODEC_TYPE_AAC, CodecParameters, Decoder, DecoderOptions};
 
-        let track = mp4.tracks().get(&track).ok_or("no sound track")?;
+        let track = mp4.tracks().get(&track_id).ok_or("no sound track")?;
         if track.media_type().ok() != Some(mp4::MediaType::AAC) {
             return Err("not AAC".to_owned());
         }
@@ -404,7 +426,7 @@ impl AacTrack {
         let decoder =
             symphonia::default::codecs::AacDecoder::try_new(&params, &DecoderOptions::default())
                 .map_err(|error| error.to_string())?;
-        let timeline = Timeline::of(track);
+        let timeline = Timeline::of(track, track.sample_count());
         // A packet's sound overlaps the one before it, so decoding starts a
         // packet early and drops what comes before `from`.
         let first = timeline.first_sample(from).saturating_sub(1).max(1);
@@ -529,25 +551,22 @@ impl rodio::Source for AacTrack {
     }
 }
 
-/// The MP4, its sound track's id, and that track's codec and profile, such as
-/// "aac (SBR)". `None` when there is no sound track.
-fn sound_track(path: &Path) -> Option<(Mp4File, u32, String)> {
-    let file = std::fs::File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
-    let mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size).ok()?;
-    let track = mp4
-        .tracks()
-        .values()
-        .find(|track| track.track_type().ok() == Some(mp4::TrackType::Audio))?;
+/// The codec and profile of an MP4 sound track, such as "aac (SBR)".
+fn format_sound_codec(track: &mp4::Mp4Track) -> String {
     let codec = track
         .media_type()
         .map_or_else(|_| "unknown".to_owned(), |media| media.to_string());
-    let codec = match track.audio_profile() {
+    match track.audio_profile() {
         Ok(profile) => format!("{codec} ({profile})"),
         Err(_) => codec,
-    };
-    let id = track.track_id();
-    Some((mp4, id, codec))
+    }
+}
+
+/// The codec and profile of the MP4's sound track, such as "aac (SBR)", or
+/// `None` when there is no sound track.
+#[cfg(test)]
+fn sound_codec(path: &Path) -> Option<String> {
+    open_audio_track(path).map(|(_, _, codec)| codec)
 }
 
 struct Session {
@@ -615,7 +634,7 @@ impl Session {
     /// Drops a sound whose output keeps failing (#507), and opens it again at
     /// the clock's position after a wait that doubles with each failure, so
     /// the video plays on silently in between.
-    fn recover_sound(&mut self, now: Instant, muted: bool, speed: f32) {
+    fn recover_sound(&mut self, now: Instant, volume: f32, speed: f32) {
         if self
             .sound
             .as_ref()
@@ -630,7 +649,7 @@ impl Session {
         if self.sound.is_some() || now < at {
             return;
         }
-        self.sound = Sound::open(&self.path, self.clock.position(now), muted, speed);
+        self.sound = Sound::open(&self.path, self.clock.position(now), volume, speed);
         match &self.sound {
             Some(sound) if self.state == State::Playing => sound.sink.play(),
             Some(_) => {}
@@ -667,11 +686,18 @@ pub struct Player {
     waker: Waker,
     session: Option<Session>,
     muted: bool,
+    /// Unmuted output level in `0.0..=1.0`, kept across mute toggles and
+    /// videos.
+    volume: f32,
     /// Whether videos open the sound device. Tests and demo screenshots
     /// play silently.
     audible: bool,
     /// When the playing video's message was last drawn on screen.
     seen: Cell<Instant>,
+    /// The posts whose videos were started automatically, oldest first. Kept
+    /// apart from the session so a decoder that refuses one is not started
+    /// again, only when the person clicks it.
+    auto: RefCell<Vec<String>>,
     /// Longest side frames are decoded to: larger while the video covers
     /// the window.
     side: u32,
@@ -693,8 +719,10 @@ impl Player {
             waker,
             session: None,
             muted: false,
+            volume: 1.0,
             audible: true,
             seen: Cell::new(Instant::now()),
+            auto: RefCell::new(Vec::new()),
             side: MAX_SIDE,
             speed: 1.0,
         }
@@ -716,7 +744,7 @@ impl Player {
             return;
         }
         self.speed = speed;
-        let muted = self.muted;
+        let volume = self.volume();
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -724,7 +752,7 @@ impl Player {
         session.clock.set_speed(speed, now);
         let position = session.clock.position(now);
         if let Some(sound) = &mut session.sound {
-            sound.restart(&session.path, position, muted, speed);
+            sound.restart(&session.path, position, volume, speed);
             if session.state == State::Playing {
                 sound.sink.play();
             }
@@ -774,7 +802,7 @@ impl Player {
 
     /// Decodes again from `to`, keeping the video playing or paused.
     fn restart(&mut self, to: Duration) {
-        let (muted, side) = (self.muted, self.side);
+        let (volume, side) = (self.volume(), self.side);
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -794,7 +822,7 @@ impl Player {
         session.frames = spawn_decoder(&session.path, to, side, self.waker.clone());
         let speed = self.speed;
         if let Some(sound) = &mut session.sound {
-            sound.restart(&session.path, to, muted, speed);
+            sound.restart(&session.path, to, volume, speed);
         }
     }
 
@@ -845,14 +873,45 @@ impl Player {
         self.muted
     }
 
+    /// Current effective output volume in `0.0..=1.0` (`0.0` while muted).
+    pub fn volume(&self) -> f32 {
+        if self.muted { 0.0 } else { self.volume }
+    }
+
+    /// Sets the video output volume in `0.0..=1.0`. Setting `0.0` mutes while
+    /// preserving the previous non-zero level for unmuting; any positive level
+    /// unmutes immediately.
+    pub fn set_volume(&mut self, volume: f32) {
+        let volume = if volume.is_nan() {
+            0.0
+        } else {
+            volume.clamp(0.0, 1.0)
+        };
+        if volume == 0.0 {
+            self.muted = true;
+        } else {
+            self.volume = volume;
+            self.muted = false;
+        }
+        self.apply_volume();
+    }
+
     pub fn toggle_mute(&mut self) {
         self.muted = !self.muted;
+        if !self.muted && self.volume <= 0.0 {
+            self.volume = 1.0;
+        }
+        self.apply_volume();
+    }
+
+    fn apply_volume(&self) {
+        let level = self.volume();
         if let Some(sound) = self
             .session
             .as_ref()
             .and_then(|session| session.sound.as_ref())
         {
-            sound.sink.set_volume(if self.muted { 0.0 } else { 1.0 });
+            sound.sink.set_volume(level);
         }
     }
 
@@ -922,6 +981,23 @@ impl Player {
         })
     }
 
+    /// Whether `message`'s video was already started automatically once.
+    pub fn auto_started(&self, message: &str) -> bool {
+        self.auto.borrow().iter().any(|started| started == message)
+    }
+
+    /// Records that `message`'s video was started automatically.
+    pub fn mark_auto_started(&self, message: &str) {
+        let mut auto = self.auto.borrow_mut();
+        if auto.iter().any(|started| started == message) {
+            return;
+        }
+        if auto.len() == AUTO_STARTED_REMEMBERED {
+            auto.remove(0);
+        }
+        auto.push(message.to_owned());
+    }
+
     /// Records that `message` was drawn on screen. A playing video that
     /// goes unseen for a while pauses, such as after scrolling far away.
     pub fn saw(&self, message: &str) {
@@ -949,7 +1025,7 @@ impl Player {
             clock,
             sound: self
                 .audible
-                .then(|| Sound::open(path, from, self.muted, self.speed))
+                .then(|| Sound::open(path, from, self.volume(), self.speed))
                 .flatten(),
             sound_retry: None,
             total: Duration::ZERO,
@@ -961,6 +1037,7 @@ impl Player {
     /// Takes decoded frames, shows the one that is due, and schedules the
     /// next repaint while the video plays.
     pub fn poll(&mut self, ctx: &egui::Context) -> Option<Notice> {
+        let volume = self.volume();
         let session = self.session.as_mut()?;
         let now = Instant::now();
         if now.saturating_duration_since(self.seen.get()) > UNSEEN {
@@ -1023,7 +1100,7 @@ impl Player {
                 return None;
             }
         }
-        session.recover_sound(now, self.muted, self.speed);
+        session.recover_sound(now, volume, self.speed);
         if session.state != State::Playing {
             return None;
         }
@@ -1057,19 +1134,28 @@ impl Player {
             ctx.request_repaint();
             return None;
         }
-        let rate = session.clock.rate();
-        let wait = session.queue.front().map_or(TICK, |(at, _)| {
-            repaint_delay(at.saturating_sub(position), rate)
-        });
+        let wait = repaint_delay(
+            session
+                .queue
+                .front()
+                .map(|(at, _)| at.saturating_sub(position)),
+            session.clock.rate(),
+        );
         ctx.request_repaint_after(wait);
         None
     }
 }
 
-/// How long to sleep before a frame that is `until` of video time away, at
-/// `rate` times speed.
-fn repaint_delay(until: Duration, rate: f64) -> Duration {
-    until.div_f64(rate).clamp(Duration::from_millis(4), TICK)
+/// Wall-clock wait until the next queued video frame is due at playback `rate`.
+fn repaint_delay(until_next: Option<Duration>, rate: f64) -> Duration {
+    let wait = until_next.map_or(TICK, |delta| {
+        if rate.is_finite() && rate > 0.0 {
+            Duration::try_from_secs_f64(delta.as_secs_f64() / rate).unwrap_or(TICK)
+        } else {
+            delta
+        }
+    });
+    wait.clamp(Duration::from_millis(4), TICK)
 }
 
 /// Starts decoding `path` from `from` on its own thread. Dropping the
@@ -1078,7 +1164,7 @@ fn spawn_decoder(path: &Path, from: Duration, side: u32, waker: Waker) -> Receiv
     let (sender, receiver) = std::sync::mpsc::sync_channel(AHEAD);
     let path = path.to_owned();
     let spawned = std::thread::Builder::new()
-        .name("video-decode".into())
+        .name(DECODE_THREAD_NAME.into())
         .spawn(move || {
             // A decoder panic reports the video as unsupported.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1152,9 +1238,9 @@ struct Timeline {
 }
 
 impl Timeline {
-    fn of(track: &mp4::Mp4Track) -> Self {
+    fn of(track: &mp4::Mp4Track, limit: u32) -> Self {
         let stbl = &track.trak.mdia.minf.stbl;
-        let limit = track.sample_count() as usize;
+        let limit = track.sample_count().min(limit) as usize;
         let mut starts = Vec::with_capacity(limit);
         let mut time = 0u64;
         'entries: for entry in &stbl.stts.entries {
@@ -1172,7 +1258,7 @@ impl Timeline {
             sync: stbl
                 .stss
                 .as_ref()
-                .map(|stss| stss.entries.clone())
+                .map(|stss| stss.entries[..limit.min(stss.entries.len())].to_vec())
                 .unwrap_or_default(),
             shift: crate::animation::edit_shift(track),
         }
@@ -1183,11 +1269,12 @@ impl Timeline {
     }
 
     /// Presentation time of a sample's composition time, in video time.
-    fn time(&self, ticks: i64) -> Duration {
-        let ticks = (ticks - self.shift as i64).max(0) as u64;
-        Duration::from_nanos(
+    fn time(&self, ticks: i64) -> Option<Duration> {
+        // Pre-roll primes the decoder but is not part of the visible edit.
+        let ticks = u64::try_from(ticks).ok()?.checked_sub(self.shift)?;
+        Some(Duration::from_nanos(
             (u128::from(ticks) * 1_000_000_000 / u128::from(self.timescale)) as u64,
-        )
+        ))
     }
 
     /// The sample to start decoding from to show `time`: the last keyframe
@@ -1206,27 +1293,85 @@ impl Timeline {
             .max()
             .unwrap_or(1)
     }
+
+    /// The samples to decode for a still shown at `time`: from the keyframe
+    /// before it to [`STILL_SLACK`] past it, so a clip whose frames do not
+    /// decode is not read to its end.
+    fn still_samples(&self, time: Duration) -> std::ops::RangeInclusive<u32> {
+        let last = self.ticks(time + STILL_SLACK);
+        // Samples are numbered from 1, so this count is the last one's number.
+        let end = self.starts.partition_point(|&start| start <= last) as u32;
+        // A broken track can give every sample the same timestamp.
+        let start = self.first_sample(time);
+        start..=end.min(start.saturating_add(STILL_SAMPLES - 1))
+    }
 }
 
-/// Presentation times of samples sent to the decoder, handed back in
-/// display order: H.264 reorders frames, so the decoder returns the
-/// earliest pending time next.
+/// A sample queued for display-order delivery after H.264 decoding.
+#[derive(Clone, Copy, Debug)]
+struct PendingFrame {
+    time: i64,
+    seq: u64,
+    matrix: Option<Matrix>,
+}
+
+impl PartialEq for PendingFrame {
+    fn eq(&self, other: &Self) -> bool {
+        (self.time, self.seq) == (other.time, other.seq)
+    }
+}
+
+impl Eq for PendingFrame {}
+
+impl PartialOrd for PendingFrame {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PendingFrame {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.time, self.seq).cmp(&(other.time, other.seq))
+    }
+}
+
+/// Presentation times and colour matrices of samples sent to the decoder,
+/// handed back in display order: H.264 reorders frames, so the decoder
+/// returns the earliest pending frame next.
 #[derive(Default)]
-struct Reorder(BinaryHeap<Reverse<i64>>);
+struct Reorder {
+    frames: BinaryHeap<Reverse<PendingFrame>>,
+    next_seq: u64,
+}
 
 impl Reorder {
-    fn push(&mut self, time: i64) {
-        self.0.push(Reverse(time));
+    fn push(&mut self, time: i64, matrix: Option<Matrix>) -> u64 {
+        // A damaged stream may submit samples without ever producing a frame.
+        // H.264 only reorders a small number of frames.
+        if self.frames.len() >= 64 {
+            self.frames.pop();
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.frames
+            .push(Reverse(PendingFrame { time, seq, matrix }));
+        seq
     }
 
-    fn pop(&mut self) -> Option<i64> {
-        self.0.pop().map(|Reverse(time)| time)
+    fn remove(&mut self, seq: u64) {
+        self.frames.retain(|Reverse(frame)| frame.seq != seq);
+    }
+
+    fn pop(&mut self) -> Option<(i64, Option<Matrix>)> {
+        self.frames
+            .pop()
+            .map(|Reverse(frame)| (frame.time, frame.matrix))
     }
 }
 
 /// How many quarter turns clockwise a track's matrix rotates the picture.
 /// The matrix is `[a b; c d]` in 16.16 fixed point.
-fn quarter_turns(a: i32, b: i32, c: i32, d: i32) -> u8 {
+pub(crate) fn quarter_turns(a: i32, b: i32, c: i32, d: i32) -> u8 {
     match (a.signum(), b.signum(), c.signum(), d.signum()) {
         (0, 1, -1, 0) => 1,
         (-1, 0, 0, -1) => 2,
@@ -1260,6 +1405,48 @@ fn decode(
     let size = file.metadata().map_err(|error| error.to_string())?.len();
     let mut mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size)
         .map_err(|error| format!("not a readable MP4: {error}"))?;
+    let length = mp4.duration();
+    let mut output = Output {
+        from,
+        side,
+        held: None,
+        frames,
+        waker,
+    };
+    decode_samples(
+        &mut mp4,
+        u32::MAX,
+        |timeline, count| timeline.first_sample(from)..=count,
+        || {
+            let sent = frames.send(Delivery::Length(length)).is_ok();
+            if sent {
+                waker.wake();
+            }
+            sent
+        },
+        |at, matrix, yuv, turns| output.frame(at.unwrap_or_default(), matrix, yuv, turns),
+    )?;
+    // A seek past the last frame still shows that frame.
+    if let Some(image) = output.held.take() {
+        let _ = frames.send(Delivery::Frame(from, image));
+    }
+    Ok(())
+}
+
+/// Playback and attachment previews use the same track, orientation and
+/// presentation order. Either consumer may stop decoding after any frame.
+fn decode_samples<R: std::io::Read + std::io::Seek>(
+    mp4: &mut mp4::Mp4Reader<R>,
+    timeline_limit: u32,
+    samples: impl FnOnce(&Timeline, u32) -> std::ops::RangeInclusive<u32>,
+    ready: impl FnOnce() -> bool,
+    mut frame: impl FnMut(
+        Option<Duration>,
+        Option<Matrix>,
+        &openh264::decoder::DecodedYUV<'_>,
+        u8,
+    ) -> bool,
+) -> Result<(), String> {
     let (track_id, count, timeline, sps, pps, turns) = {
         let track = mp4
             .tracks()
@@ -1272,7 +1459,7 @@ fn decode(
         (
             track.track_id(),
             track.sample_count(),
-            Timeline::of(track),
+            Timeline::of(track, timeline_limit),
             track
                 .sequence_parameter_set()
                 .map_err(|error| error.to_string())?
@@ -1287,10 +1474,9 @@ fn decode(
             },
         )
     };
-    if frames.send(Delivery::Length(mp4.duration())).is_err() {
+    if !ready() {
         return Ok(());
     }
-    waker.wake();
     // Flushing after every packet, the default, breaks streams with
     // B-frames: the decoder then gives up at the first one. Reordered frames
     // come out on their own and the rest with `flush_remaining`.
@@ -1300,47 +1486,203 @@ fn decode(
             .flush_after_decode(openh264::decoder::Flush::NoFlush),
     )
     .map_err(|error| error.to_string())?;
+    let mut colour = StreamColour::new(&sps, &pps);
     let mut parameters = Vec::new();
     crate::animation::push_annex_b(&mut parameters, &sps);
     crate::animation::push_annex_b(&mut parameters, &pps);
     let _ = decoder.decode(&parameters);
     let mut order = Reorder::default();
-    let mut output = Output {
-        from,
-        turns,
-        side,
-        held: None,
-        frames,
-        waker,
-    };
-    for sample_id in timeline.first_sample(from)..=count {
+    let mut annex_b = Vec::new();
+    for sample_id in samples(&timeline, count) {
         let Ok(Some(sample)) = mp4.read_sample(track_id, sample_id) else {
             break;
         };
-        order.push(sample.start_time as i64 + i64::from(sample.rendering_offset));
-        let mut annex_b = Vec::with_capacity(sample.bytes.len() + 16);
+        let matrix = colour.update_sample(&sample.bytes);
+        let seq = order.push(
+            (sample.start_time as i64).saturating_add(i64::from(sample.rendering_offset)),
+            matrix,
+        );
+        annex_b.clear();
         crate::animation::avcc_to_annex_b(&mut annex_b, &sample.bytes);
-        if let Ok(Some(yuv)) = decoder.decode(&annex_b) {
-            let at = timeline.time(order.pop().unwrap_or_default());
-            if !output.frame(at, &yuv) {
-                return Ok(());
+        match decoder.decode(&annex_b) {
+            Ok(Some(yuv)) => {
+                let (ticks, matrix) = order.pop().unwrap_or((0, colour.active()));
+                let at = timeline.time(ticks);
+                if !frame(at, matrix, &yuv, turns) {
+                    return Ok(());
+                }
             }
+            Ok(None) => {}
+            Err(_) => order.remove(seq),
         }
     }
     let rest = decoder
         .flush_remaining()
         .map_err(|error| error.to_string())?;
     for yuv in &rest {
-        let at = timeline.time(order.pop().unwrap_or_default());
-        if !output.frame(at, yuv) {
+        let (ticks, matrix) = order.pop().unwrap_or((0, colour.active()));
+        let at = timeline.time(ticks);
+        if !frame(at, matrix, yuv, turns) {
             return Ok(());
         }
     }
-    // A seek past the last frame still shows that frame.
-    if let Some(image) = output.held.take() {
-        let _ = frames.send(Delivery::Frame(from, image));
-    }
     Ok(())
+}
+
+/// What a video staged to send shows before it plays.
+#[derive(Debug)]
+pub struct Still {
+    /// An upright frame from about a second in, as the thumbnail sent with
+    /// the video is taken, since openings are often black. `None` when the
+    /// video is not H.264, which plays only in the system player.
+    pub picture: Option<ColorImage>,
+    pub length: Duration,
+}
+
+/// Limit both the preview timing table and the number of decoded samples.
+const STILL_SAMPLES: u32 = 512;
+
+/// How far into a video its still is taken, at most: half of a shorter one.
+const STILL_AT: Duration = Duration::from_secs(1);
+
+/// How far past its moment a still is looked for. Reordered frames come out
+/// a few frames late, well within it.
+const STILL_SLACK: Duration = Duration::from_secs(1);
+
+/// The staged attachment owns the only strong reference. A parked draft
+/// keeps its job, but a discarded attachment no longer needs a decoder.
+pub(crate) type Review = std::sync::OnceLock<[u8; 32]>;
+
+/// Decode exactly the bytes hashed, even if another program overwrites
+/// the original in place. Small clips stay in memory, larger ones spill
+/// to an anonymous file closed as soon as the still is ready.
+pub(crate) fn still(path: &Path, side: u32, review: &std::sync::Weak<Review>) -> Option<Still> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, Write};
+    if review.strong_count() == 0 {
+        return None;
+    }
+    // Opening a FIFO can wait indefinitely for a writer, tying up a preview slot.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut options = std::fs::File::options();
+    options.read(true);
+    // The path can be replaced between metadata and open. Recheck the handle below.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).ok()?;
+    let before = file.metadata().ok()?;
+    // Bound temporary storage even for a sparse file claiming a huge size.
+    if !before.is_file() || before.len() > 2 * 1024 * 1024 * 1024 {
+        return None;
+    }
+    let mut snapshot = tempfile::spooled_tempfile(8 * 1024 * 1024);
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 128 * 1024];
+    let mut remaining = before.len();
+    while remaining > 0 {
+        if review.strong_count() == 0 {
+            return None;
+        }
+        let count = file.read(&mut buffer).ok()?;
+        if count == 0 {
+            return None;
+        }
+        remaining = remaining.checked_sub(count as u64)?;
+        snapshot.write_all(&buffer[..count]).ok()?;
+        hash.update(&buffer[..count]);
+    }
+    if review.strong_count() == 0 {
+        return None;
+    }
+    snapshot.rewind().ok()?;
+    let still = still_from(std::io::BufReader::new(snapshot), before.len(), side)?;
+    review.upgrade()?.set(hash.finalize().into()).ok()?;
+    Some(still)
+}
+
+/// [`still`] of an MP4 of `size` bytes read from `reader`. Once its header
+/// reads, its length is known, whatever becomes of the picture.
+fn still_from<R: std::io::Read + std::io::Seek>(reader: R, size: u64, side: u32) -> Option<Still> {
+    let mut mp4 = mp4::Mp4Reader::read_header(reader, size).ok()?;
+    let length = mp4.duration();
+    let picture = first_picture(&mut mp4, STILL_AT.min(length / 2), side);
+    Some(Still { picture, length })
+}
+
+/// An upright picture no larger than `side` from `at` into `mp4`'s video,
+/// or `None` when it has no H.264 video that decodes there.
+fn first_picture<R: std::io::Read + std::io::Seek>(
+    mp4: &mut mp4::Mp4Reader<R>,
+    at: Duration,
+    side: u32,
+) -> Option<ColorImage> {
+    // Convert only the requested frame. If decoding ends early, replay the
+    // same bounded range to its last decoded frame, even for sparse clips.
+    // Identify it by decode output order, since timestamps can repeat.
+    // A longer audio track can outlast the visible portion of the video.
+    // Stay inside the first non-empty edit that edit_shift selects.
+    let track = mp4
+        .tracks()
+        .values()
+        .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))?;
+    let end = if let Some(edits) = track
+        .trak
+        .edts
+        .as_ref()
+        .and_then(|edts| edts.elst.as_ref())
+        .filter(|list| !list.entries.is_empty())
+    {
+        let edit = edits.entries.iter().find(|entry| {
+            entry.media_time != u64::from(u32::MAX) && entry.media_time != u64::MAX
+        })?;
+        if edit.media_rate != 1 || edit.media_rate_fraction != 0 || edit.segment_duration == 0 {
+            return None;
+        }
+        let nanos =
+            u128::from(edit.segment_duration) * 1_000_000_000 / u128::from(mp4.timescale().max(1));
+        Duration::from_nanos(u64::try_from(nanos).ok()?)
+    } else {
+        mp4.duration()
+    };
+    // Seek within the edit so a later keyframe cannot skip its last frame.
+    let at = if end.is_zero() {
+        at
+    } else {
+        at.min(end - Duration::from_nanos(1))
+    };
+    let mut fallback = None;
+    for _ in 0..2 {
+        let mut decoded = 0;
+        let mut image = None;
+        let _ = decode_samples(
+            mp4,
+            STILL_SAMPLES,
+            |timeline, _| timeline.still_samples(at),
+            || true,
+            |shown, matrix, yuv, turns| {
+                let Some(shown) = shown else { return true };
+                if !end.is_zero() && shown >= end {
+                    return false;
+                }
+                decoded += 1;
+                if shown >= at || fallback == Some(decoded) {
+                    image = picture(yuv, turns, side, matrix);
+                    return false;
+                }
+                true
+            },
+        );
+        if image.is_some() || decoded == 0 {
+            return image;
+        }
+        fallback = Some(decoded);
+    }
+    None
 }
 
 /// Frames this close before a seek target are converted, so the picture
@@ -1350,7 +1692,6 @@ const FRAME: Duration = Duration::from_millis(100);
 /// Sends decoded frames from a start time on.
 struct Output<'a> {
     from: Duration,
-    turns: u8,
     /// Longest side of the pictures sent.
     side: u32,
     /// The newest frame before `from`, which shows at `from` until the next
@@ -1363,10 +1704,16 @@ struct Output<'a> {
 impl Output<'_> {
     /// Sends a frame shown at `at`. Frames before the start only prime the
     /// decoder after a seek. Returns false once nobody is listening.
-    fn frame(&mut self, at: Duration, yuv: &openh264::decoder::DecodedYUV<'_>) -> bool {
+    fn frame(
+        &mut self,
+        at: Duration,
+        matrix: Option<Matrix>,
+        yuv: &openh264::decoder::DecodedYUV<'_>,
+        turns: u8,
+    ) -> bool {
         if at < self.from {
             if at + FRAME >= self.from {
-                self.held = picture(yuv, self.turns, self.side);
+                self.held = picture(yuv, turns, self.side, matrix);
             }
             return true;
         }
@@ -1376,7 +1723,7 @@ impl Output<'_> {
         {
             return false;
         }
-        let Some(image) = picture(yuv, self.turns, self.side) else {
+        let Some(image) = picture(yuv, turns, self.side, matrix) else {
             return true;
         };
         let sent = self.frames.send(Delivery::Frame(at, image)).is_ok();
@@ -1385,12 +1732,13 @@ impl Output<'_> {
     }
 }
 
-/// Converts a YUV 4:2:0 picture to RGB, scaled to `out` when it differs from `size`.
+/// Converts a limited-range BT.601 YUV 4:2:0 picture to RGB, scaled to `out` when it differs from
+/// `size`.
 ///
-/// Shared with the call screen, which has raw camera planes and decoded peer frames rather than a
-/// whole file to play. `turns` is quarter turns clockwise to apply while converting; a call passes
-/// [`orientation_turns`] of the peer's `device_orientation`, and `out` stays the size the picture
-/// has *before* those turns, since the rotation swaps the result's sides.
+/// Shared with the camera and call screen, which encode and exchange BT.601 camera planes rather
+/// than an MP4 video file. `turns` is quarter turns clockwise to apply while converting; a call
+/// passes [`orientation_turns`] of the peer's `device_orientation`, and `out` stays the size the
+/// picture has *before* those turns, since the rotation swaps the result's sides.
 pub(crate) fn rgb_image(
     y: &[u8],
     u: &[u8],
@@ -1410,6 +1758,7 @@ pub(crate) fn rgb_image(
         },
         out,
         turns,
+        Matrix::BT601,
     )
 }
 
@@ -1430,8 +1779,14 @@ pub(crate) fn orientation_turns(orientation: u8) -> u8 {
 }
 
 /// Turns one decoded frame into an upright picture no larger than `side`
-/// on its longest side.
-fn picture(yuv: &openh264::decoder::DecodedYUV<'_>, turns: u8, side: u32) -> Option<ColorImage> {
+/// on its longest side, using `matrix` when the stream declared one or
+/// falling back to [`Matrix::for_size`].
+fn picture(
+    yuv: &openh264::decoder::DecodedYUV<'_>,
+    turns: u8,
+    side: u32,
+    matrix: Option<Matrix>,
+) -> Option<ColorImage> {
     use openh264::formats::YUVSource;
 
     let (width, height) = yuv.dimensions();
@@ -1450,6 +1805,7 @@ fn picture(yuv: &openh264::decoder::DecodedYUV<'_>, turns: u8, side: u32) -> Opt
         &planes,
         (out_width as usize, out_height as usize),
         turns,
+        matrix.unwrap_or_else(|| Matrix::for_size(width, height)),
     ))
 }
 
@@ -1462,62 +1818,766 @@ struct Planes<'a> {
     size: (usize, usize),
 }
 
-/// Converts limited-range BT.601 YUV to RGB at `out` size, turned clockwise
-/// by `turns` quarter turns. Scaling happens during the conversion, one
-/// sample per output pixel, so a large video costs about as much as a small
-/// one; when scaling, luma is averaged over the first two by two source
-/// pixels each output pixel covers, which keeps downscaled edges smooth.
-fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> ColorImage {
+/// Returns `true` when `plane` covers `rows` rows of `cols` bytes spaced `stride` bytes apart.
+fn plane_fits(plane: &[u8], rows: usize, cols: usize, stride: usize) -> bool {
+    if rows == 0 || cols == 0 {
+        return true;
+    }
+    if stride < cols {
+        return false;
+    }
+    (rows - 1)
+        .checked_mul(stride)
+        .and_then(|last_row| last_row.checked_add(cols))
+        .is_some_and(|needed| plane.len() >= needed)
+}
+
+/// Converts limited-range YUV to RGB with `matrix` at `out` size, turned
+/// clockwise by `turns` quarter turns. Scaling happens during the conversion,
+/// one sample per output pixel, so a large video costs about as much as a small
+/// one; when scaling, luma is averaged over the first two by two source pixels
+/// each output pixel covers, which keeps downscaled edges smooth.
+fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8, matrix: Matrix) -> ColorImage {
     let (width, height) = planes.size;
     let (out_width, out_height) = out;
+    let turns = turns & 3;
     let turned = if turns % 2 == 1 {
         [out_height, out_width]
     } else {
         [out_width, out_height]
     };
-    let scaling = out != planes.size;
-    let mut pixels = vec![egui::Color32::BLACK; out_width * out_height];
-    for oy in 0..out_height {
-        let sy = (oy * height / out_height).min(height - 1);
-        let below = if scaling {
-            (sy + 1).min(height - 1)
-        } else {
-            sy
-        };
-        let luma = &planes.y[sy * planes.strides.0..];
-        let luma_below = &planes.y[below * planes.strides.0..];
-        let u = &planes.u[sy / 2 * planes.strides.1..];
-        let v = &planes.v[sy / 2 * planes.strides.2..];
-        for ox in 0..out_width {
-            let sx = (ox * width / out_width).min(width - 1);
-            let right = if scaling { (sx + 1).min(width - 1) } else { sx };
-            let y = (u32::from(luma[sx])
-                + u32::from(luma[right])
-                + u32::from(luma_below[sx])
-                + u32::from(luma_below[right])
-                + 2)
-                / 4;
-            let (tx, ty) = match turns {
-                1 => (out_height - 1 - oy, ox),
-                2 => (out_width - 1 - ox, out_height - 1 - oy),
-                3 => (oy, out_width - 1 - ox),
-                _ => (ox, oy),
-            };
-            pixels[ty * turned[0] + tx] = rgb(y as i32, i32::from(u[sx / 2]), i32::from(v[sx / 2]));
-        }
+    if out_width == 0 || out_height == 0 {
+        return ColorImage::new(turned, Vec::new());
     }
+    if out_width.checked_mul(out_height).is_none() {
+        return ColorImage::new([0, 0], Vec::new());
+    }
+    if width == 0 || height == 0 {
+        return ColorImage::filled(turned, egui::Color32::BLACK);
+    }
+    let chroma_w = width.div_ceil(2);
+    let chroma_h = height.div_ceil(2);
+    if !plane_fits(planes.y, height, width, planes.strides.0)
+        || !plane_fits(planes.u, chroma_h, chroma_w, planes.strides.1)
+        || !plane_fits(planes.v, chroma_h, chroma_w, planes.strides.2)
+    {
+        return ColorImage::filled(turned, egui::Color32::BLACK);
+    }
+    let pixels = if out == planes.size {
+        convert_unscaled(planes, turns, matrix)
+    } else {
+        convert_scaled(planes, out, turns, matrix)
+    };
     ColorImage::new(turned, pixels)
 }
 
-/// One limited-range BT.601 pixel in RGB.
-fn rgb(y: i32, u: i32, v: i32) -> egui::Color32 {
-    let (c, d, e) = (298 * (y - 16), u - 128, v - 128);
-    let channel = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
-    egui::Color32::from_rgb(
-        channel(c + 409 * e),
-        channel(c - 100 * d - 208 * e),
-        channel(c + 516 * d),
+fn unscaled_row_planes<'a>(
+    planes: &'a Planes<'a>,
+    oy: usize,
+    width: usize,
+    chroma_w: usize,
+) -> (&'a [u8], &'a [u8], &'a [u8]) {
+    let luma = &planes.y[oy * planes.strides.0..oy * planes.strides.0 + width];
+    let chroma_row = oy / 2;
+    let u = &planes.u[chroma_row * planes.strides.1..chroma_row * planes.strides.1 + chroma_w];
+    let v = &planes.v[chroma_row * planes.strides.2..chroma_row * planes.strides.2 + chroma_w];
+    (luma, u, v)
+}
+
+fn convert_unscaled(planes: &Planes<'_>, turns: u8, matrix: Matrix) -> Vec<egui::Color32> {
+    let (width, height) = planes.size;
+    let chroma_w = width.div_ceil(2);
+    match turns {
+        1 => {
+            let mut pixels = vec![egui::Color32::TRANSPARENT; width * height];
+            for oy in 0..height {
+                let (luma, u, v) = unscaled_row_planes(planes, oy, width, chroma_w);
+                let col = height - 1 - oy;
+                let (luma_pairs, luma_rem) = luma.as_chunks::<2>();
+                for (pair_idx, ((&[y0, y1], &u_val), &v_val)) in
+                    luma_pairs.iter().zip(u).zip(v).enumerate()
+                {
+                    let (r_uv, g_uv, b_uv) = chroma_offsets(matrix, u_val, v_val);
+                    let ox = pair_idx * 2;
+                    pixels[ox * height + col] = rgb_from_offsets(i32::from(y0), r_uv, g_uv, b_uv);
+                    pixels[(ox + 1) * height + col] =
+                        rgb_from_offsets(i32::from(y1), r_uv, g_uv, b_uv);
+                }
+                if let Some(&y_last) = luma_rem.first() {
+                    let idx = luma_pairs.len();
+                    let (r_uv, g_uv, b_uv) = chroma_offsets(matrix, u[idx], v[idx]);
+                    pixels[(width - 1) * height + col] =
+                        rgb_from_offsets(i32::from(y_last), r_uv, g_uv, b_uv);
+                }
+            }
+            pixels
+        }
+        2 => {
+            let mut pixels = Vec::with_capacity(width * height);
+            for oy in (0..height).rev() {
+                let (luma, u, v) = unscaled_row_planes(planes, oy, width, chroma_w);
+                let (luma_pairs, luma_rem) = luma.as_chunks::<2>();
+                if let Some(&y_last) = luma_rem.first() {
+                    let idx = luma_pairs.len();
+                    let (r_uv, g_uv, b_uv) = chroma_offsets(matrix, u[idx], v[idx]);
+                    pixels.push(rgb_from_offsets(i32::from(y_last), r_uv, g_uv, b_uv));
+                }
+                for ((&[y0, y1], &u_val), &v_val) in luma_pairs
+                    .iter()
+                    .zip(&u[..luma_pairs.len()])
+                    .zip(&v[..luma_pairs.len()])
+                    .rev()
+                {
+                    let (r_uv, g_uv, b_uv) = chroma_offsets(matrix, u_val, v_val);
+                    pixels.push(rgb_from_offsets(i32::from(y1), r_uv, g_uv, b_uv));
+                    pixels.push(rgb_from_offsets(i32::from(y0), r_uv, g_uv, b_uv));
+                }
+            }
+            pixels
+        }
+        3 => {
+            let mut pixels = vec![egui::Color32::TRANSPARENT; width * height];
+            for oy in 0..height {
+                let (luma, u, v) = unscaled_row_planes(planes, oy, width, chroma_w);
+                let (luma_pairs, luma_rem) = luma.as_chunks::<2>();
+                for (pair_idx, ((&[y0, y1], &u_val), &v_val)) in
+                    luma_pairs.iter().zip(u).zip(v).enumerate()
+                {
+                    let (r_uv, g_uv, b_uv) = chroma_offsets(matrix, u_val, v_val);
+                    let ox = pair_idx * 2;
+                    pixels[(width - 1 - ox) * height + oy] =
+                        rgb_from_offsets(i32::from(y0), r_uv, g_uv, b_uv);
+                    pixels[(width - 2 - ox) * height + oy] =
+                        rgb_from_offsets(i32::from(y1), r_uv, g_uv, b_uv);
+                }
+                if let Some(&y_last) = luma_rem.first() {
+                    let idx = luma_pairs.len();
+                    let (r_uv, g_uv, b_uv) = chroma_offsets(matrix, u[idx], v[idx]);
+                    pixels[oy] = rgb_from_offsets(i32::from(y_last), r_uv, g_uv, b_uv);
+                }
+            }
+            pixels
+        }
+        _ => {
+            let mut pixels = Vec::with_capacity(width * height);
+            for oy in 0..height {
+                let (luma, u, v) = unscaled_row_planes(planes, oy, width, chroma_w);
+                convert_row_unscaled(luma, u, v, &mut pixels, matrix);
+            }
+            pixels
+        }
+    }
+}
+
+fn convert_row_unscaled(
+    luma: &[u8],
+    u: &[u8],
+    v: &[u8],
+    dst: &mut Vec<egui::Color32>,
+    matrix: Matrix,
+) {
+    let (luma_pairs, luma_rem) = luma.as_chunks::<2>();
+    for ((&[y0, y1], &u_val), &v_val) in luma_pairs.iter().zip(u).zip(v) {
+        let (r_uv, g_uv, b_uv) = chroma_offsets(matrix, u_val, v_val);
+        dst.push(rgb_from_offsets(i32::from(y0), r_uv, g_uv, b_uv));
+        dst.push(rgb_from_offsets(i32::from(y1), r_uv, g_uv, b_uv));
+    }
+    if let Some(&y_last) = luma_rem.first() {
+        let idx = luma_pairs.len();
+        let (r_uv, g_uv, b_uv) = chroma_offsets(matrix, u[idx], v[idx]);
+        dst.push(rgb_from_offsets(i32::from(y_last), r_uv, g_uv, b_uv));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScaleCol {
+    sx: u32,
+    right: u32,
+    cx: u32,
+}
+
+fn with_scale_cols<R>(width: usize, out_width: usize, f: impl FnOnce(&[ScaleCol]) -> R) -> R {
+    const STACK_COLS: usize = 2048;
+    let make = |ox: usize| {
+        let sx = (ox * width / out_width).min(width - 1);
+        ScaleCol {
+            sx: sx as u32,
+            right: (sx + 1).min(width - 1) as u32,
+            cx: (sx / 2) as u32,
+        }
+    };
+    if out_width <= STACK_COLS {
+        let mut stack = [ScaleCol {
+            sx: 0,
+            right: 0,
+            cx: 0,
+        }; STACK_COLS];
+        for (ox, col) in stack[..out_width].iter_mut().enumerate() {
+            *col = make(ox);
+        }
+        f(&stack[..out_width])
+    } else {
+        let cols: Vec<ScaleCol> = (0..out_width).map(make).collect();
+        f(&cols)
+    }
+}
+
+fn scaled_row_planes<'a>(
+    planes: &'a Planes<'a>,
+    out_height: usize,
+    oy: usize,
+    chroma_w: usize,
+) -> (&'a [u8], &'a [u8], &'a [u8], &'a [u8]) {
+    let (width, height) = planes.size;
+    let sy = (oy * height / out_height).min(height - 1);
+    let below = (sy + 1).min(height - 1);
+    let luma = &planes.y[sy * planes.strides.0..sy * planes.strides.0 + width];
+    let luma_below = &planes.y[below * planes.strides.0..below * planes.strides.0 + width];
+    let chroma_row = sy / 2;
+    let u = &planes.u[chroma_row * planes.strides.1..chroma_row * planes.strides.1 + chroma_w];
+    let v = &planes.v[chroma_row * planes.strides.2..chroma_row * planes.strides.2 + chroma_w];
+    (luma, luma_below, u, v)
+}
+
+fn convert_scaled(
+    planes: &Planes<'_>,
+    out: (usize, usize),
+    turns: u8,
+    matrix: Matrix,
+) -> Vec<egui::Color32> {
+    let (width, _) = planes.size;
+    let (out_width, out_height) = out;
+    let chroma_w = width.div_ceil(2);
+    let sample_pixel = |col: ScaleCol, luma: &[u8], luma_below: &[u8], u: &[u8], v: &[u8]| {
+        let sx = col.sx as usize;
+        let right = col.right as usize;
+        let cx = col.cx as usize;
+        let y = (u32::from(luma[sx])
+            + u32::from(luma[right])
+            + u32::from(luma_below[sx])
+            + u32::from(luma_below[right])
+            + 2)
+            >> 2;
+        let (r_uv, g_uv, b_uv) = chroma_offsets(matrix, u[cx], v[cx]);
+        rgb_from_offsets(y as i32, r_uv, g_uv, b_uv)
+    };
+    with_scale_cols(width, out_width, |cols| match turns {
+        1 => {
+            let mut pixels = vec![egui::Color32::TRANSPARENT; out_width * out_height];
+            for oy in 0..out_height {
+                let (luma, luma_below, u, v) = scaled_row_planes(planes, out_height, oy, chroma_w);
+                let col_dst = out_height - 1 - oy;
+                for (ox, &col) in cols.iter().enumerate() {
+                    pixels[ox * out_height + col_dst] = sample_pixel(col, luma, luma_below, u, v);
+                }
+            }
+            pixels
+        }
+        2 => {
+            let mut pixels = Vec::with_capacity(out_width * out_height);
+            for oy in (0..out_height).rev() {
+                let (luma, luma_below, u, v) = scaled_row_planes(planes, out_height, oy, chroma_w);
+                pixels.extend(
+                    cols.iter()
+                        .rev()
+                        .map(|&col| sample_pixel(col, luma, luma_below, u, v)),
+                );
+            }
+            pixels
+        }
+        3 => {
+            let mut pixels = vec![egui::Color32::TRANSPARENT; out_width * out_height];
+            for oy in 0..out_height {
+                let (luma, luma_below, u, v) = scaled_row_planes(planes, out_height, oy, chroma_w);
+                for (ox, &col) in cols.iter().enumerate() {
+                    pixels[(out_width - 1 - ox) * out_height + oy] =
+                        sample_pixel(col, luma, luma_below, u, v);
+                }
+            }
+            pixels
+        }
+        _ => {
+            let mut pixels = Vec::with_capacity(out_width * out_height);
+            for oy in 0..out_height {
+                let (luma, luma_below, u, v) = scaled_row_planes(planes, out_height, oy, chroma_w);
+                pixels.extend(
+                    cols.iter()
+                        .map(|&col| sample_pixel(col, luma, luma_below, u, v)),
+                );
+            }
+            pixels
+        }
+    })
+}
+
+#[inline(always)]
+fn chroma_offsets(matrix: Matrix, u: u8, v: u8) -> (i32, i32, i32) {
+    let d = i32::from(u) - 128;
+    let e = i32::from(v) - 128;
+    (
+        matrix.rv * e + 128,
+        matrix.gu * d + matrix.gv * e + 128,
+        matrix.bu * d + 128,
     )
+}
+
+#[inline(always)]
+fn rgb_from_offsets(y: i32, r_uv: i32, g_uv: i32, b_uv: i32) -> egui::Color32 {
+    let c = 298 * (y - 16);
+    egui::Color32::from_rgb(
+        ((c + r_uv) >> 8).clamp(0, 255) as u8,
+        ((c + g_uv) >> 8).clamp(0, 255) as u8,
+        ((c + b_uv) >> 8).clamp(0, 255) as u8,
+    )
+}
+
+/// Limited-range YUV-to-RGB matrix coefficients (8-bit fractional fixed point).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Matrix {
+    rv: i32,
+    gu: i32,
+    gv: i32,
+    bu: i32,
+}
+
+impl Matrix {
+    const BT601: Self = Self {
+        rv: 409,
+        gu: -100,
+        gv: -208,
+        bu: 516,
+    };
+    const BT709: Self = Self {
+        rv: 459,
+        gu: -55,
+        gv: -136,
+        bu: 541,
+    };
+
+    /// Maps an ITU-T H.264 Table E-5 `matrix_coefficients` code to a matrix.
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::BT709),
+            5 | 6 => Some(Self::BT601),
+            _ => None,
+        }
+    }
+
+    /// Reads the declared colour matrix from an H.264 SPS NAL unit's VUI
+    /// parameters (ITU-T H.264 7.3.2.1.1 and Annex E.1.1). Returns `None` when
+    /// VUI colour information is absent, unspecified, uses another matrix, or
+    /// the SPS is truncated or malformed.
+    #[cfg(test)]
+    fn from_sps(nal: &[u8]) -> Option<Self> {
+        parse_sps(nal).and_then(|(_, matrix)| matrix)
+    }
+
+    /// Selects BT.709 for HD frames (720p+ in either orientation) and BT.601
+    /// for SD frames.
+    fn for_size(width: usize, height: usize) -> Self {
+        if width.max(height) >= 1280 || width.min(height) >= 720 {
+            Self::BT709
+        } else {
+            Self::BT601
+        }
+    }
+
+    #[cfg(test)]
+    fn rgb(self, y: i32, u: i32, v: i32) -> egui::Color32 {
+        let (c, d, e) = (298 * (y - 16), u - 128, v - 128);
+        let channel = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
+        egui::Color32::from_rgb(
+            channel(c + self.rv * e),
+            channel(c + self.gu * d + self.gv * e),
+            channel(c + self.bu * d),
+        )
+    }
+}
+
+/// Tracks H.264 SPS and PPS parameter sets across a stream and resolves the
+/// colour matrix declared by the SPS actually referenced by each sample's
+/// slices.
+#[derive(Debug)]
+struct StreamColour {
+    /// Declared colour matrix by `seq_parameter_set_id` (`0..=31`).
+    /// `None` means no valid SPS has been seen for that id; `Some(None)` means
+    /// a valid SPS with no supported VUI colour declaration.
+    sps: [Option<Option<Matrix>>; 32],
+    /// Referenced `seq_parameter_set_id` (`0..=31`) by `pic_parameter_set_id`
+    /// (`0..=255`).
+    pps: [Option<u8>; 256],
+    /// Colour matrix of the currently active SPS, or `None` to fall back to
+    /// [`Matrix::for_size`].
+    active: Option<Matrix>,
+}
+
+impl StreamColour {
+    /// Seeds parameter-set tables from the track's `avcC` SPS and PPS.
+    fn new(sps: &[u8], pps: &[u8]) -> Self {
+        let mut tracker = Self {
+            sps: [None; 32],
+            pps: [None; 256],
+            active: None,
+        };
+        let initial_sps = tracker.ingest_sps(sps);
+        let initial_pps_sps = tracker.ingest_pps(pps);
+        tracker.active = initial_pps_sps
+            .and_then(|id| tracker.sps[usize::from(id)])
+            .or(initial_sps)
+            .flatten();
+        tracker
+    }
+
+    fn active(&self) -> Option<Matrix> {
+        self.active
+    }
+
+    fn ingest_sps(&mut self, nal: &[u8]) -> Option<Option<Matrix>> {
+        let (sps_id, matrix) = parse_sps(nal)?;
+        self.sps[usize::from(sps_id)] = Some(matrix);
+        Some(matrix)
+    }
+
+    fn ingest_pps(&mut self, nal: &[u8]) -> Option<u8> {
+        let (pps_id, sps_id) = parse_pps(nal)?;
+        self.pps[usize::from(pps_id)] = Some(sps_id);
+        Some(sps_id)
+    }
+
+    /// Walks length-prefixed AVCC NAL units in `sample`, storing valid in-band
+    /// SPS/PPS definitions and activating the colour matrix of the SPS
+    /// referenced by the sample's VCL slice headers.
+    fn update_sample(&mut self, mut sample: &[u8]) -> Option<Matrix> {
+        while sample.len() >= 4 {
+            let length = u32::from_be_bytes([sample[0], sample[1], sample[2], sample[3]]) as usize;
+            sample = &sample[4..];
+            if length == 0 || length > sample.len() {
+                break;
+            }
+            let nal = &sample[..length];
+            match nal[0] & 0x1f {
+                7 => {
+                    self.ingest_sps(nal);
+                }
+                8 => {
+                    self.ingest_pps(nal);
+                }
+                1 | 2 | 5 => {
+                    if let Some(pps_id) = parse_slice_pps_id(nal)
+                        && let Some(sps_id) = self.pps[usize::from(pps_id)]
+                        && let Some(matrix) = self.sps[usize::from(sps_id)]
+                    {
+                        self.active = matrix;
+                    }
+                }
+                _ => {}
+            }
+            sample = &sample[length..];
+        }
+        self.active
+    }
+}
+
+/// Unescapes an H.264 NAL payload (after the 1-byte NAL header) into RBSP by
+/// removing emulation-prevention bytes (`0x00 0x00 0x03`).
+fn unescape_rbsp(payload: &[u8]) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(payload.len());
+    let mut zeros = 0u8;
+    for &byte in payload {
+        if zeros == 2 && byte == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(byte);
+        zeros = if byte == 0 { (zeros + 1).min(2) } else { 0 };
+    }
+    rbsp
+}
+
+/// Unescapes up to `N` RBSP bytes from an H.264 NAL payload without heap
+/// allocation, for reading short headers (PPS and VCL slice headers).
+fn unescape_rbsp_prefix<const N: usize>(payload: &[u8]) -> ([u8; N], usize) {
+    let mut out = [0u8; N];
+    let mut len = 0;
+    let mut zeros = 0u8;
+    for &byte in payload {
+        if zeros == 2 && byte == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out[len] = byte;
+        len += 1;
+        if len == N {
+            break;
+        }
+        zeros = if byte == 0 { (zeros + 1).min(2) } else { 0 };
+    }
+    (out, len)
+}
+
+/// Parses an H.264 SPS NAL unit (`nal_unit_type == 7`) and returns
+/// `(seq_parameter_set_id, declared_matrix)`.
+///
+/// Returns `None` when the NAL is not a valid SPS or is truncated/malformed.
+/// Returns `Some((sps_id, None))` for a valid SPS whose VUI omits colour
+/// matrix information or declares an unspecified/unsupported matrix code.
+fn parse_sps(nal: &[u8]) -> Option<(u8, Option<Matrix>)> {
+    // NAL header: forbidden_zero_bit (0) and nal_unit_type == 7 (SPS).
+    let header = *nal.first()?;
+    if (header & 0x80) != 0 || (header & 0x1f) != 7 {
+        return None;
+    }
+    // Do not copy an arbitrarily large sample claiming to be an SPS.
+    if nal.len() > 65535 {
+        return None;
+    }
+    let rbsp = unescape_rbsp(&nal[1..]);
+    let mut bits = BitReader::new(&rbsp);
+    let profile_idc = bits.bits(8)? as u8;
+    bits.skip(16)?; // constraint flags + reserved_zero_2bits + level_idc
+    let sps_id = bits.ue()?;
+    if sps_id > 31 {
+        return None;
+    }
+    let sps_id = sps_id as u8;
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma_format_idc = bits.ue()?;
+        if chroma_format_idc > 3 {
+            return None;
+        }
+        if chroma_format_idc == 3 {
+            bits.skip(1)?; // separate_colour_plane_flag
+        }
+        bits.ue()?; // bit_depth_luma_minus8
+        bits.ue()?; // bit_depth_chroma_minus8
+        bits.skip(1)?; // qpprime_y_zero_transform_bypass_flag
+        if bits.flag()? {
+            // seq_scaling_matrix_present_flag
+            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..count {
+                if bits.flag()? {
+                    skip_scaling_list(&mut bits, if i < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+    bits.ue()?; // log2_max_frame_num_minus4
+    match bits.ue()? {
+        // pic_order_cnt_type
+        0 => {
+            bits.ue()?; // log2_max_pic_order_cnt_lsb_minus4
+        }
+        1 => {
+            bits.skip(1)?; // delta_pic_order_always_zero_flag
+            bits.se()?; // offset_for_non_ref_pic
+            bits.se()?; // offset_for_top_to_bottom_field
+            let cycle_len = bits.ue()?;
+            if cycle_len > 255 {
+                return None;
+            }
+            for _ in 0..cycle_len {
+                bits.se()?; // offset_for_ref_frame[i]
+            }
+        }
+        2 => {}
+        _ => return None,
+    }
+    bits.ue()?; // max_num_ref_frames
+    bits.skip(1)?; // gaps_in_frame_num_value_allowed_flag
+    bits.ue()?; // pic_width_in_mbs_minus1
+    bits.ue()?; // pic_height_in_map_units_minus1
+    if !bits.flag()? {
+        // frame_mbs_only_flag == 0
+        bits.skip(1)?; // mb_adaptive_frame_field_flag
+    }
+    bits.skip(1)?; // direct_8x8_inference_flag
+    if bits.flag()? {
+        // frame_cropping_flag
+        for _ in 0..4 {
+            bits.ue()?;
+        }
+    }
+    let matrix = if !bits.flag()? {
+        // vui_parameters_present_flag == 0
+        None
+    } else {
+        if bits.flag()? {
+            // aspect_ratio_info_present_flag
+            if bits.bits(8)? == 255 {
+                // Extended_SAR: sar_width (16) + sar_height (16)
+                bits.skip(32)?;
+            }
+        }
+        if bits.flag()? {
+            // overscan_info_present_flag
+            bits.skip(1)?; // overscan_appropriate_flag
+        }
+        if !bits.flag()? {
+            // video_signal_type_present_flag == 0
+            None
+        } else {
+            bits.skip(4)?; // video_format (3) + video_full_range_flag (1)
+            if !bits.flag()? {
+                // colour_description_present_flag == 0
+                None
+            } else {
+                bits.skip(16)?; // colour_primaries (8) + transfer_characteristics (8)
+                let matrix_coefficients = bits.bits(8)? as u8;
+                Matrix::from_code(matrix_coefficients)
+            }
+        }
+    };
+    if !bits.has_trailing_one() {
+        return None;
+    }
+    Some((sps_id, matrix))
+}
+
+/// Parses `(pic_parameter_set_id, seq_parameter_set_id)` from an H.264 PPS
+/// NAL unit (`nal_unit_type == 8`, ITU-T H.264 7.3.2.2).
+fn parse_pps(nal: &[u8]) -> Option<(u8, u8)> {
+    let header = *nal.first()?;
+    if (header & 0x80) != 0 || (header & 0x1f) != 8 {
+        return None;
+    }
+    let (buf, len) = unescape_rbsp_prefix::<16>(&nal[1..]);
+    let mut bits = BitReader::new(&buf[..len]);
+    let pps_id = bits.ue()?;
+    let sps_id = bits.ue()?;
+    if pps_id > 255 || sps_id > 31 {
+        return None;
+    }
+    if len < buf.len() && !bits.has_trailing_one() {
+        return None;
+    }
+    Some((pps_id as u8, sps_id as u8))
+}
+
+/// Parses `pic_parameter_set_id` from an H.264 slice header (NAL unit types
+/// 1, 2, and 5; ITU-T H.264 7.3.3). Data partitions B and C (types 3 and 4)
+/// do not carry a slice header.
+fn parse_slice_pps_id(nal: &[u8]) -> Option<u8> {
+    let header = *nal.first()?;
+    if (header & 0x80) != 0 || !matches!(header & 0x1f, 1 | 2 | 5) {
+        return None;
+    }
+    let (buf, len) = unescape_rbsp_prefix::<16>(&nal[1..]);
+    let mut bits = BitReader::new(&buf[..len]);
+    bits.ue()?; // first_mb_in_slice
+    let slice_type = bits.ue()?;
+    let pps_id = bits.ue()?;
+    if slice_type > 9 || pps_id > 255 {
+        return None;
+    }
+    if len < buf.len() && !bits.has_trailing_one() {
+        return None;
+    }
+    Some(pps_id as u8)
+}
+
+/// Bounds-checked MSB-first bit reader over an H.264 RBSP buffer.
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    bit: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, bit: 0 }
+    }
+
+    fn bit(&mut self) -> Option<u8> {
+        let byte = *self.bytes.get(self.bit / 8)?;
+        let value = (byte >> (7 - (self.bit % 8))) & 1;
+        self.bit += 1;
+        Some(value)
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        Some(self.bit()? != 0)
+    }
+
+    fn bits(&mut self, count: u8) -> Option<u32> {
+        debug_assert!(count <= 32);
+        let mut value = 0u32;
+        for _ in 0..count {
+            value = (value << 1) | u32::from(self.bit()?);
+        }
+        Some(value)
+    }
+
+    fn skip(&mut self, count: usize) -> Option<()> {
+        let end = self.bit.checked_add(count)?;
+        let total = self.bytes.len().checked_mul(8)?;
+        if end > total {
+            return None;
+        }
+        self.bit = end;
+        Some(())
+    }
+
+    /// Reads an unsigned Exp-Golomb code (`ue(v)`).
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0u8;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.bits(zeros)?;
+        let base = (1u64 << zeros) - 1;
+        u32::try_from(base + u64::from(suffix)).ok()
+    }
+
+    /// Reads a signed Exp-Golomb code (`se(v)`).
+    fn se(&mut self) -> Option<i32> {
+        let code = self.ue()?;
+        let magnitude = code.div_ceil(2);
+        if code % 2 == 1 {
+            i32::try_from(magnitude).ok()
+        } else {
+            i32::try_from(magnitude).ok().and_then(i32::checked_neg)
+        }
+    }
+
+    /// Whether at least one `1` bit remains in the RBSP (every valid H.264
+    /// RBSP ends with `rbsp_stop_one_bit`).
+    fn has_trailing_one(&self) -> bool {
+        let byte_idx = self.bit / 8;
+        let bit_offset = self.bit % 8;
+        let Some(&first) = self.bytes.get(byte_idx) else {
+            return false;
+        };
+        let mask = 0xffu8 >> bit_offset;
+        if (first & mask) != 0 {
+            return true;
+        }
+        self.bytes[byte_idx + 1..].iter().any(|&b| b != 0)
+    }
+}
+
+/// Skips one H.264 scaling list (ITU-T H.264 7.3.2.1.1.1).
+fn skip_scaling_list(bits: &mut BitReader<'_>, size: usize) -> Option<()> {
+    let mut last_scale = 8i32;
+    let mut next_scale = 8i32;
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta_scale = bits.se()?;
+            next_scale = last_scale.wrapping_add(delta_scale) & 0xff;
+        }
+        if next_scale == 0 {
+            break;
+        }
+        last_scale = next_scale;
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -1568,6 +2628,22 @@ mod tests {
         assert_eq!(texture.resolution(), image.resolution());
         assert_eq!(session.last_frame.as_deref(), Some(&image));
         assert!(new_ctx.tex_manager().read().meta(texture.id()).is_some());
+    }
+
+    #[test]
+    fn an_automatic_start_is_remembered_after_another_video_and_a_stop() {
+        let mut player = Player::new(Waker::default());
+        assert!(!player.auto_started("a"));
+        player.mark_auto_started("a");
+        player.mark_auto_started("b");
+        assert!(player.auto_started("a"), "an earlier post is not forgotten");
+        assert!(player.auto_started("b"));
+        assert!(!player.auto_started("c"));
+        // A refused decode clears the session, not the attempts.
+        player.stop();
+        assert!(player.message().is_none());
+        assert!(player.auto_started("a"));
+        assert!(player.auto_started("b"));
     }
 
     #[test]
@@ -1775,22 +2851,12 @@ mod tests {
     /// What a silent video's log line names about its sound track.
     #[test]
     fn the_sound_track_is_named_by_codec_and_profile() {
-        let codec = |path: &Path| sound_track(path).map(|(_, _, codec)| codec);
-        assert_eq!(codec(Path::new(SAMPLE)).as_deref(), Some("aac (LC)"));
+        assert_eq!(sound_codec(Path::new(SAMPLE)).as_deref(), Some("aac (LC)"));
         let directory = tempfile::tempdir().unwrap();
         let unreadable = directory.path().join("clip.mp4");
         std::fs::write(&unreadable, b"not a video").unwrap();
-        assert_eq!(codec(&unreadable), None);
-    }
-
-    #[test]
-    fn a_faster_video_sleeps_less_before_the_next_frame() {
-        let due = Duration::from_millis(30);
-        assert_eq!(repaint_delay(due, 1.0), due);
-        assert_eq!(repaint_delay(due, 1.5), Duration::from_millis(20));
-        assert_eq!(repaint_delay(due, 2.0), Duration::from_millis(15));
-        assert_eq!(repaint_delay(Duration::ZERO, 2.0), Duration::from_millis(4));
-        assert_eq!(repaint_delay(TICK * 4, 2.0), TICK);
+        assert_eq!(sound_codec(&unreadable), None);
+        assert!(sound_decoder(&unreadable, Duration::ZERO).is_none());
     }
 
     #[test]
@@ -1963,21 +3029,31 @@ mod tests {
             sync: Vec::new(),
             shift: 2048,
         };
-        assert_eq!(timeline.time(2048), Duration::ZERO);
-        assert_eq!(timeline.time(2048 + 15_360), Duration::from_secs(1));
-        assert_eq!(timeline.time(0), Duration::ZERO);
+        assert_eq!(timeline.time(2048), Some(Duration::ZERO));
+        assert_eq!(timeline.time(2048 + 15_360), Some(Duration::from_secs(1)));
+        assert_eq!(timeline.time(0), None);
         assert_eq!(timeline.ticks(Duration::from_secs(1)), 2048 + 15_360);
     }
 
     #[test]
     fn reorder_hands_back_display_order() {
         let mut order = Reorder::default();
-        for time in [0, 3, 1, 2] {
-            order.push(time);
+        for (time, matrix) in [
+            (0, Some(Matrix::BT601)),
+            (3, Some(Matrix::BT709)),
+            (1, Some(Matrix::BT601)),
+            (2, None),
+        ] {
+            order.push(time, matrix);
         }
         assert_eq!(
             std::iter::from_fn(|| order.pop()).collect::<Vec<_>>(),
-            [0, 1, 2, 3]
+            [
+                (0, Some(Matrix::BT601)),
+                (1, Some(Matrix::BT601)),
+                (2, None),
+                (3, Some(Matrix::BT709)),
+            ]
         );
     }
 
@@ -1987,6 +3063,186 @@ mod tests {
         assert_eq!(quarter_turns(0, 0x10000, -0x10000, 0), 1);
         assert_eq!(quarter_turns(-0x10000, 0, 0, -0x10000), 2);
         assert_eq!(quarter_turns(0, -0x10000, 0x10000, 0), 3);
+    }
+
+    #[test]
+    fn a_staged_video_keeps_its_length_when_its_picture_cannot_be_read() {
+        // The sample with no sequence parameter set in its avcC: the header
+        // and the length read, the picture cannot. numOfSequenceParameterSets
+        // is the low five bits after the version, profile, compatibility,
+        // level and NAL length bytes.
+        let mut bytes = std::fs::read(SAMPLE).unwrap();
+        let avcc = bytes
+            .windows(4)
+            .position(|name| name == b"avcC")
+            .expect("the sample is H.264");
+        bytes[avcc + 9] &= 0xe0;
+        let size = bytes.len() as u64;
+        let still = still_from(std::io::Cursor::new(bytes), size, 1024)
+            .expect("the header reads, so the length is known");
+        assert_eq!(still.length.as_secs_f32().round(), 3.0);
+        assert!(still.picture.is_none());
+    }
+
+    #[test]
+    fn a_still_never_falls_back_to_frames_before_the_edit() {
+        let mut bytes = std::fs::read(SAMPLE).unwrap();
+        // Move the first video edit's media_time beyond all available frames.
+        let edit = bytes.windows(4).position(|name| name == b"elst").unwrap();
+        assert_eq!(bytes[edit + 4], 0);
+        bytes[edit + 16..edit + 20].copy_from_slice(&100_000u32.to_be_bytes());
+        let size = bytes.len() as u64;
+        let still = still_from(std::io::Cursor::new(bytes), size, 160).unwrap();
+        assert!(still.picture.is_none());
+        assert!(!still.length.is_zero());
+    }
+
+    #[test]
+    fn a_still_stops_at_the_video_edit_even_when_audio_continues() {
+        let mut bytes = std::fs::read(SAMPLE).unwrap();
+        let edit = bytes.windows(4).position(|name| name == b"elst").unwrap();
+        // Keep only one movie tick of the video. The audio still runs for 3s.
+        bytes[edit + 12..edit + 16].copy_from_slice(&1u32.to_be_bytes());
+        let size = bytes.len() as u64;
+        let still = still_from(std::io::Cursor::new(bytes), size, 1024).unwrap();
+        let first = collect(Path::new(SAMPLE), Duration::ZERO)
+            .into_iter()
+            .find_map(|delivery| match delivery {
+                Delivery::Frame(_, image) => Some(image),
+                _ => None,
+            })
+            .unwrap();
+        assert!(still.picture.unwrap().pixels() == first.pixels());
+    }
+
+    #[test]
+    fn a_still_falls_back_to_the_last_frame_before_its_moment() {
+        let frames = collect(Path::new(SAMPLE), Duration::ZERO);
+        let mut images = frames.iter().filter_map(|delivery| match delivery {
+            Delivery::Frame(_, image) => Some(image.pixels()),
+            _ => None,
+        });
+        let first = images.next().unwrap();
+        let last = images.next_back().unwrap();
+        assert!(
+            first != last,
+            "fixture must distinguish the fallback frames"
+        );
+        let file = std::fs::File::open(SAMPLE).unwrap();
+        let size = file.metadata().unwrap().len();
+        let mut mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size).unwrap();
+        let image = first_picture(&mut mp4, Duration::from_secs(10), 1024).unwrap();
+        assert!(image.pixels() == last, "use the last available frame");
+    }
+
+    #[test]
+    fn a_still_bounds_the_timing_table_before_decoding() {
+        let file = std::fs::File::open(SAMPLE).unwrap();
+        let size = file.metadata().unwrap().len();
+        let mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size).unwrap();
+        let track = mp4
+            .tracks()
+            .values()
+            .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))
+            .unwrap();
+        assert!(track.sample_count() > 2);
+        let preview = Timeline::of(track, 2);
+        assert_eq!(preview.starts.len(), 2);
+        assert!(preview.sync.len() <= 2);
+    }
+
+    #[test]
+    fn a_still_decodes_from_its_keyframe_to_shortly_after_it() {
+        // An hour at 60 frames a second, with a keyframe every two seconds.
+        let timeline = Timeline {
+            timescale: 600,
+            starts: (0..216_000).map(|frame| frame * 10).collect(),
+            sync: (0..1_800).map(|key| key * 120 + 1).collect(),
+            shift: 0,
+        };
+        let samples = timeline.still_samples(Duration::from_secs(1));
+        assert_eq!(*samples.start(), 1, "from the keyframe before the still");
+        assert_eq!(
+            *samples.end(),
+            121,
+            "to a second past it, however long the clip, so frames that do not decode end it there"
+        );
+    }
+
+    #[test]
+    fn repeated_timestamps_cannot_make_a_preview_read_the_entire_track() {
+        let timeline = Timeline {
+            timescale: 600,
+            starts: vec![0; 100_000],
+            sync: vec![1],
+            shift: 0,
+        };
+        assert_eq!(timeline.still_samples(Duration::from_secs(1)).count(), 512);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_video_fifo_does_not_wait_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let review = Arc::new(Review::new());
+            let _ = tx.send(still(&path, 160, &Arc::downgrade(&review)).is_none());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("preview blocked on a FIFO")
+        );
+    }
+
+    #[test]
+    fn a_staged_video_shows_its_length_and_a_bounded_frame() {
+        let still = still(
+            Path::new(SAMPLE),
+            1024,
+            &Arc::downgrade(&Arc::new(Review::new())),
+        )
+        .expect("the sample is an MP4");
+        assert_eq!(still.length.as_secs_f32().round(), 3.0);
+        let picture = still.picture.expect("the sample is H.264");
+        assert_eq!(picture.resolution(), [320, 180]);
+        let small = super::still(
+            Path::new(SAMPLE),
+            160,
+            &Arc::downgrade(&Arc::new(Review::new())),
+        )
+        .unwrap();
+        assert_eq!(small.picture.unwrap().resolution(), [160, 90]);
+    }
+
+    #[test]
+    fn a_staged_video_still_turns_upright_as_its_track_says() {
+        // The sample with its track turned a quarter clockwise, as a phone
+        // held upright records: tkhd's matrix is a, b, u, c, d, ... after
+        // the version's times, the track id, the duration and 16 bytes more.
+        let mut bytes = std::fs::read(SAMPLE).unwrap();
+        let mut from = 0;
+        while let Some(found) = bytes[from..].windows(4).position(|name| name == b"tkhd") {
+            let tkhd = from + found;
+            let times = if bytes[tkhd + 4] == 1 { 32 } else { 20 };
+            let matrix = tkhd + 8 + times + 16;
+            for (offset, value) in [(0, 0), (4, 0x10000), (12, -0x10000), (16, 0)] {
+                bytes[matrix + offset..matrix + offset + 4]
+                    .copy_from_slice(&i32::to_be_bytes(value));
+            }
+            from = tkhd + 4;
+        }
+        let size = bytes.len() as u64;
+        let still = still_from(std::io::Cursor::new(bytes), size, 1024).unwrap();
+        assert_eq!(still.picture.unwrap().resolution(), [180, 320]);
     }
 
     #[test]
@@ -2049,18 +3305,18 @@ mod tests {
         };
         let black = egui::Color32::from_rgb(0, 0, 0);
         let white = egui::Color32::from_rgb(255, 255, 255);
-        let full = convert(&planes, (4, 2), 0);
+        let full = convert(&planes, (4, 2), 0, Matrix::BT601);
         assert_eq!(full.resolution(), [4, 2]);
         assert_eq!(full.pixels()[..4], [black, black, white, white]);
-        let half = convert(&planes, (2, 1), 0);
+        let half = convert(&planes, (2, 1), 0, Matrix::BT601);
         assert_eq!(half.pixels(), [black, white]);
         // A quarter turn clockwise puts the left half on top.
-        let turned = convert(&planes, (2, 1), 1);
+        let turned = convert(&planes, (2, 1), 1, Matrix::BT601);
         assert_eq!(turned.resolution(), [1, 2]);
         assert_eq!(turned.pixels(), [black, white]);
-        let upside_down = convert(&planes, (2, 1), 2);
+        let upside_down = convert(&planes, (2, 1), 2, Matrix::BT601);
         assert_eq!(upside_down.pixels(), [white, black]);
-        let back = convert(&planes, (2, 1), 3);
+        let back = convert(&planes, (2, 1), 3, Matrix::BT601);
         assert_eq!(back.pixels(), [white, black]);
     }
 
@@ -2088,7 +3344,7 @@ mod tests {
         };
         let black = egui::Color32::from_rgb(0, 0, 0);
         let white = egui::Color32::from_rgb(255, 255, 255);
-        let upright = convert(&planes, (4, 2), orientation_turns(1));
+        let upright = convert(&planes, (4, 2), orientation_turns(1), Matrix::BT601);
         assert_eq!(
             upright.resolution(),
             [2, 4],
@@ -2099,10 +3355,10 @@ mod tests {
             [white, white, white, white, black, black, black, black]
         );
         // An upright frame is left alone, and a half turn swaps the halves without reshaping.
-        let alone = convert(&planes, (4, 2), orientation_turns(0));
+        let alone = convert(&planes, (4, 2), orientation_turns(0), Matrix::BT601);
         assert_eq!(alone.resolution(), [4, 2]);
         assert_eq!(alone.pixels()[..4], [black, black, white, white]);
-        let halves = convert(&planes, (4, 2), orientation_turns(2));
+        let halves = convert(&planes, (4, 2), orientation_turns(2), Matrix::BT601);
         assert_eq!(halves.resolution(), [4, 2]);
         assert_eq!(halves.pixels()[..4], [white, white, black, black]);
     }
@@ -2113,9 +3369,817 @@ mod tests {
             a.r().abs_diff(b[0]) <= 2 && a.g().abs_diff(b[1]) <= 2 && a.b().abs_diff(b[2]) <= 2
         };
         // Limited-range BT.601 red, green, and blue.
-        assert!(near(rgb(81, 90, 240), [255, 0, 0]));
-        assert!(near(rgb(145, 54, 34), [0, 255, 0]));
-        assert!(near(rgb(41, 240, 110), [0, 0, 255]));
+        assert!(near(Matrix::BT601.rgb(81, 90, 240), [255, 0, 0]));
+        assert!(near(Matrix::BT601.rgb(145, 54, 34), [0, 255, 0]));
+        assert!(near(Matrix::BT601.rgb(41, 240, 110), [0, 0, 255]));
+        // Limited-range BT.709 red, green, blue, black, and white.
+        assert!(near(Matrix::BT709.rgb(63, 102, 240), [255, 0, 0]));
+        assert!(near(Matrix::BT709.rgb(173, 42, 26), [0, 255, 0]));
+        assert!(near(Matrix::BT709.rgb(32, 240, 118), [0, 0, 255]));
+        assert_eq!(
+            Matrix::BT709.rgb(16, 128, 128),
+            egui::Color32::from_rgb(0, 0, 0)
+        );
+        assert_eq!(
+            Matrix::BT709.rgb(235, 128, 128),
+            egui::Color32::from_rgb(255, 255, 255)
+        );
+    }
+
+    #[test]
+    fn convert_uses_bt709_for_hd_dimensions() {
+        // Pure BT.709 red (63, 102, 240): landscape and portrait HD use BT.709,
+        // while landscape and portrait SD stay BT.601.
+        for (width, height) in [(1280usize, 720usize), (720, 1280), (1920, 1080)] {
+            assert_eq!(Matrix::for_size(width, height), Matrix::BT709);
+            let y = vec![63u8; width * height];
+            let u = vec![102u8; (width / 2) * (height / 2)];
+            let v = vec![240u8; (width / 2) * (height / 2)];
+            let hd = convert(
+                &Planes {
+                    y: &y,
+                    u: &u,
+                    v: &v,
+                    strides: (width, width / 2, width / 2),
+                    size: (width, height),
+                },
+                (2, 2),
+                0,
+                Matrix::for_size(width, height),
+            );
+            let px = hd.pixels()[0];
+            assert!(
+                px.r() >= 253 && px.g() <= 2 && px.b() <= 2,
+                "expected BT.709 red for {width}x{height}, got {px:?}"
+            );
+        }
+        for (width, height) in [
+            (480usize, 848usize),
+            (540, 960),
+            (480, 720),
+            (848, 480),
+            (4, 2),
+        ] {
+            assert_eq!(Matrix::for_size(width, height), Matrix::BT601);
+            let y = vec![63u8; width * height];
+            let u = vec![102u8; (width / 2) * (height / 2)];
+            let v = vec![240u8; (width / 2) * (height / 2)];
+            let sd = convert(
+                &Planes {
+                    y: &y,
+                    u: &u,
+                    v: &v,
+                    strides: (width, width / 2, width / 2),
+                    size: (width, height),
+                },
+                (2, 2),
+                0,
+                Matrix::for_size(width, height),
+            );
+            assert_eq!(sd.pixels()[0], Matrix::BT601.rgb(63, 102, 240));
+        }
+    }
+
+    /// Minimal MSB-first H.264 bitstream writer for constructing test SPS NALs.
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit_pos: u8,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bit_pos: 0,
+            }
+        }
+
+        fn bit(&mut self, value: u8) {
+            if self.bit_pos == 0 {
+                self.bytes.push(0);
+            }
+            if value != 0 {
+                let last = self.bytes.last_mut().unwrap();
+                *last |= 1 << (7 - self.bit_pos);
+            }
+            self.bit_pos = (self.bit_pos + 1) % 8;
+        }
+
+        fn bits(&mut self, value: u32, count: u8) {
+            for shift in (0..count).rev() {
+                self.bit(((value >> shift) & 1) as u8);
+            }
+        }
+
+        fn ue(&mut self, value: u32) {
+            let code = u64::from(value) + 1;
+            let bits = (64 - code.leading_zeros()) as u8;
+            for _ in 0..(bits - 1) {
+                self.bit(0);
+            }
+            self.bits(code as u32, bits);
+        }
+
+        fn se(&mut self, value: i32) {
+            let code = if value <= 0 {
+                (i64::from(value).unsigned_abs() * 2) as u32
+            } else {
+                (value as u32) * 2 - 1
+            };
+            self.ue(code);
+        }
+
+        /// Finishes the RBSP with a stop bit and wraps it in a NAL unit with
+        /// `header` and H.264 emulation-prevention bytes (`0x00 0x00 0x03`).
+        fn into_nal(mut self, header: u8) -> Vec<u8> {
+            self.bit(1); // rbsp_stop_one_bit
+            let mut nal = Vec::with_capacity(self.bytes.len() + 4);
+            nal.push(header);
+            let mut zeros = 0u8;
+            for byte in self.bytes {
+                if zeros == 2 && byte <= 0x03 {
+                    nal.push(0x03);
+                    zeros = 0;
+                }
+                nal.push(byte);
+                zeros = if byte == 0 { (zeros + 1).min(2) } else { 0 };
+            }
+            nal
+        }
+
+        /// Finishes the RBSP with a stop bit and wraps it in an SPS NAL unit.
+        fn into_sps_nal(self) -> Vec<u8> {
+            self.into_nal(0x67) // nal_ref_idc = 3, nal_unit_type = 7 (SPS)
+        }
+    }
+
+    fn synthetic_sps(
+        profile_idc: u8,
+        high_options: bool,
+        vui: Option<Option<u8>>,
+        extended_sar: Option<(u16, u16)>,
+    ) -> Vec<u8> {
+        synthetic_sps_with_id(0, profile_idc, high_options, vui, extended_sar)
+    }
+
+    fn synthetic_sps_with_id(
+        sps_id: u32,
+        profile_idc: u8,
+        high_options: bool,
+        vui: Option<Option<u8>>,
+        extended_sar: Option<(u16, u16)>,
+    ) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.bits(u32::from(profile_idc), 8);
+        w.bits(0, 8); // constraint flags
+        w.bits(31, 8); // level_idc 3.1
+        w.ue(sps_id); // seq_parameter_set_id
+        if matches!(
+            profile_idc,
+            100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+        ) {
+            w.ue(1); // chroma_format_idc = 4:2:0
+            w.ue(0); // bit_depth_luma_minus8
+            w.ue(0); // bit_depth_chroma_minus8
+            w.bit(0); // qpprime_y_zero_transform_bypass_flag
+            w.bit(u8::from(high_options)); // seq_scaling_matrix_present_flag
+            if high_options {
+                // Present list 0 with delta_scale = -8 (next_scale == 0 early exit),
+                // present list 6 (64 entries, 2 deltas then -10 -> 0), skip the rest.
+                for i in 0..8 {
+                    if i == 0 {
+                        w.bit(1);
+                        w.se(-8);
+                    } else if i == 6 {
+                        w.bit(1);
+                        w.se(2); // last_scale = 10
+                        w.se(-10); // next_scale = 0
+                    } else {
+                        w.bit(0);
+                    }
+                }
+            }
+        }
+        w.ue(0); // log2_max_frame_num_minus4
+        if high_options {
+            w.ue(1); // pic_order_cnt_type = 1
+            w.bit(0); // delta_pic_order_always_zero_flag
+            w.se(-2); // offset_for_non_ref_pic
+            w.se(3); // offset_for_top_to_bottom_field
+            w.ue(2); // num_ref_frames_in_pic_order_cnt_cycle
+            w.se(1);
+            w.se(-1);
+        } else {
+            w.ue(0); // pic_order_cnt_type = 0
+            w.ue(2); // log2_max_pic_order_cnt_lsb_minus4
+        }
+        w.ue(1); // max_num_ref_frames
+        w.bit(0); // gaps_in_frame_num_value_allowed_flag
+        w.ue(79); // pic_width_in_mbs_minus1 (1280)
+        w.ue(44); // pic_height_in_map_units_minus1 (720)
+        if high_options {
+            w.bit(0); // frame_mbs_only_flag = 0
+            w.bit(1); // mb_adaptive_frame_field_flag
+        } else {
+            w.bit(1); // frame_mbs_only_flag = 1
+        }
+        w.bit(1); // direct_8x8_inference_flag
+        w.bit(u8::from(high_options)); // frame_cropping_flag
+        if high_options {
+            for offset in [0, 0, 0, 4] {
+                w.ue(offset);
+            }
+        }
+        match vui {
+            None => w.bit(0), // vui_parameters_present_flag = 0
+            Some(colour_matrix) => {
+                w.bit(1); // vui_parameters_present_flag = 1
+                if let Some((sar_w, sar_h)) = extended_sar {
+                    w.bit(1); // aspect_ratio_info_present_flag
+                    w.bits(255, 8); // Extended_SAR
+                    w.bits(u32::from(sar_w), 16);
+                    w.bits(u32::from(sar_h), 16);
+                } else {
+                    w.bit(0);
+                }
+                w.bit(u8::from(high_options)); // overscan_info_present_flag
+                if high_options {
+                    w.bit(1); // overscan_appropriate_flag
+                }
+                w.bit(1); // video_signal_type_present_flag
+                w.bits(5, 3); // video_format = unspecified
+                w.bit(0); // video_full_range_flag = limited
+                match colour_matrix {
+                    None => w.bit(0), // colour_description_present_flag = 0
+                    Some(code) => {
+                        w.bit(1); // colour_description_present_flag = 1
+                        w.bits(u32::from(code), 8); // colour_primaries
+                        w.bits(u32::from(code), 8); // transfer_characteristics
+                        w.bits(u32::from(code), 8); // matrix_coefficients
+                    }
+                }
+                // Remaining optional VUI flags (chroma_loc, timing, nal/vcl HRD,
+                // pic_struct, bitstream_restriction), all absent.
+                w.bits(0, 6);
+            }
+        }
+        w.into_sps_nal()
+    }
+
+    #[test]
+    fn sps_matrix_parses_vui_coefficients_and_handles_edge_cases() {
+        // Explicit BT.709 (1) and BT.601 (5, 6).
+        assert_eq!(
+            Matrix::from_sps(&synthetic_sps(66, false, Some(Some(1)), None)),
+            Some(Matrix::BT709)
+        );
+        assert_eq!(
+            Matrix::from_sps(&synthetic_sps(66, false, Some(Some(5)), None)),
+            Some(Matrix::BT601)
+        );
+        assert_eq!(
+            Matrix::from_sps(&synthetic_sps(66, false, Some(Some(6)), None)),
+            Some(Matrix::BT601)
+        );
+
+        // Unspecified (2), unsupported codes (0, 9), missing colour description,
+        // and absent VUI all fall back (`None`).
+        for code in [0, 2, 9] {
+            assert_eq!(
+                Matrix::from_sps(&synthetic_sps(66, false, Some(Some(code)), None)),
+                None
+            );
+        }
+        assert_eq!(
+            Matrix::from_sps(&synthetic_sps(66, false, Some(None), None)),
+            None
+        );
+        assert_eq!(
+            Matrix::from_sps(&synthetic_sps(66, false, None, None)),
+            None
+        );
+
+        // High profile with scaling lists, POC type 1, cropping, overscan, and
+        // Extended_SAR (0, 1) which injects emulation-prevention bytes (00 00 03).
+        let complex_601 = synthetic_sps(100, true, Some(Some(6)), Some((0, 1)));
+        assert!(
+            complex_601.windows(3).any(|w| w == [0x00, 0x00, 0x03]),
+            "expected emulation-prevention byte in test SPS"
+        );
+        assert_eq!(Matrix::from_sps(&complex_601), Some(Matrix::BT601));
+        let complex_709 = synthetic_sps(100, true, Some(Some(1)), Some((0, 1)));
+        assert_eq!(Matrix::from_sps(&complex_709), Some(Matrix::BT709));
+
+        // Real sample.mp4 SPS has VUI without video_signal_type -> falls back.
+        let file = std::fs::File::open(SAMPLE).unwrap();
+        let size = file.metadata().unwrap().len();
+        let mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size).unwrap();
+        let track = mp4
+            .tracks()
+            .values()
+            .find(|t| t.track_type().ok() == Some(mp4::TrackType::Video))
+            .unwrap();
+        assert_eq!(
+            Matrix::from_sps(track.sequence_parameter_set().unwrap()),
+            None
+        );
+
+        // Malformed, non-SPS, and truncated buffers return `None` without panicking.
+        assert_eq!(parse_sps(&[]), None);
+        assert_eq!(parse_sps(&[0x68, 0xe9, 0x78]), None); // PPS, not SPS
+        assert_eq!(parse_sps(&[0x87, 0x64, 0x00, 0x1f]), None); // forbidden bit set
+        assert_eq!(parse_sps(&[0x67, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+        // Out-of-range seq_parameter_set_id (> 31) is rejected as malformed.
+        assert_eq!(
+            parse_sps(&synthetic_sps_with_id(32, 66, false, Some(Some(1)), None)),
+            None
+        );
+        for len in 0..complex_601.len() {
+            assert_eq!(parse_sps(&complex_601[..len]), None);
+        }
+        // Valid VUI-less SPS returns `Some((id, None))`, while any truncation
+        // returns `None` so callers distinguish removed VUI from malformed SPS.
+        let sps_no_vui = synthetic_sps_with_id(3, 66, false, None, None);
+        assert_eq!(parse_sps(&sps_no_vui), Some((3, None)));
+        for len in 0..sps_no_vui.len() {
+            assert_eq!(parse_sps(&sps_no_vui[..len]), None);
+        }
+    }
+
+    fn synthetic_pps(pps_id: u32, sps_id: u32) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.ue(pps_id);
+        w.ue(sps_id);
+        w.bit(0); // entropy_coding_mode_flag
+        w.bit(0); // bottom_field_pic_order_in_frame_present_flag
+        w.ue(0); // num_slice_groups_minus1
+        w.into_nal(0x68) // nal_ref_idc = 3, nal_unit_type = 8 (PPS)
+    }
+
+    fn synthetic_slice(nal_type: u8, first_mb: u32, slice_type: u32, pps_id: u32) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.ue(first_mb);
+        w.ue(slice_type);
+        w.ue(pps_id);
+        w.bits(0, 4); // frame_num
+        w.into_nal(0x60 | (nal_type & 0x1f))
+    }
+
+    fn push_avcc_nal(out: &mut Vec<u8>, nal: &[u8]) {
+        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+
+    #[test]
+    fn stream_colour_clears_override_on_vui_less_replacement_sps_and_ignores_malformed() {
+        let sps0_601 = synthetic_sps_with_id(0, 66, false, Some(Some(6)), None);
+        let sps0_no_vui = synthetic_sps_with_id(0, 66, false, None, None);
+        let sps0_unspec = synthetic_sps_with_id(0, 66, false, Some(Some(2)), None);
+        let pps0 = synthetic_pps(0, 0);
+        let slice_pps0 = synthetic_slice(5, 0, 2, 0);
+        let non_idr_pps0 = synthetic_slice(1, 0, 0, 0);
+
+        // Start with BT.601 in avcC.
+        let mut colour = StreamColour::new(&sps0_601, &pps0);
+        assert_eq!(colour.active(), Some(Matrix::BT601));
+
+        // Sample without an SPS preserves the active BT.601 override.
+        let mut plain_sample = Vec::new();
+        push_avcc_nal(&mut plain_sample, &non_idr_pps0);
+        assert_eq!(colour.update_sample(&plain_sample), Some(Matrix::BT601));
+
+        // Sample with a malformed/truncated SPS preserves the active BT.601 override.
+        let mut malformed_sample = Vec::new();
+        push_avcc_nal(&mut malformed_sample, &sps0_601[..sps0_601.len() - 2]);
+        push_avcc_nal(&mut malformed_sample, &slice_pps0);
+        assert_eq!(colour.update_sample(&malformed_sample), Some(Matrix::BT601));
+
+        // Valid replacement active SPS without VUI clears BT.601 back to `None`
+        // so HD frames can use the BT.709 dimension fallback.
+        let mut cleared_sample = Vec::new();
+        push_avcc_nal(&mut cleared_sample, &sps0_no_vui);
+        push_avcc_nal(&mut cleared_sample, &slice_pps0);
+        assert_eq!(colour.update_sample(&cleared_sample), None);
+
+        // Re-assert BT.601, then replace with an unspecified matrix code (2) -> also clears.
+        let mut restore_sample = Vec::new();
+        push_avcc_nal(&mut restore_sample, &sps0_601);
+        push_avcc_nal(&mut restore_sample, &slice_pps0);
+        assert_eq!(colour.update_sample(&restore_sample), Some(Matrix::BT601));
+
+        let mut unspec_sample = Vec::new();
+        push_avcc_nal(&mut unspec_sample, &sps0_unspec);
+        push_avcc_nal(&mut unspec_sample, &slice_pps0);
+        assert_eq!(colour.update_sample(&unspec_sample), None);
+    }
+
+    #[test]
+    fn stream_colour_activates_matrix_only_when_slices_select_its_sps() {
+        let sps0_601 = synthetic_sps_with_id(0, 66, false, Some(Some(6)), None);
+        let sps1_709 = synthetic_sps_with_id(1, 66, false, Some(Some(1)), None);
+        let pps0_to_sps0 = synthetic_pps(0, 0);
+        let pps1_to_sps1 = synthetic_pps(1, 1);
+        let slice_pps0 = synthetic_slice(1, 0, 0, 0);
+        // Large first_mb_in_slice (22 leading zeros -> 0x00 0x00 0x02 in RBSP)
+        // forces an emulation-prevention byte (00 00 03) in the slice header to
+        // exercise RBSP prefix unescaping.
+        let slice_pps1 = synthetic_slice(5, 0x0040_0000, 2, 1);
+        assert!(
+            slice_pps1.windows(3).any(|w| w == [0x00, 0x00, 0x03]),
+            "expected emulation-prevention byte in synthetic slice"
+        );
+
+        // avcC seeds SPS 0 (BT.601) and PPS 0 -> SPS 0.
+        let mut colour = StreamColour::new(&sps0_601, &pps0_to_sps0);
+        assert_eq!(colour.active(), Some(Matrix::BT601));
+
+        // Sample announces SPS 1 (BT.709) and PPS 1 -> SPS 1, but its slice
+        // still references PPS 0 -> SPS 0: BT.601 must stay active.
+        let mut announce_only = Vec::new();
+        push_avcc_nal(&mut announce_only, &sps1_709);
+        push_avcc_nal(&mut announce_only, &pps1_to_sps1);
+        push_avcc_nal(&mut announce_only, &slice_pps0);
+        assert_eq!(colour.update_sample(&announce_only), Some(Matrix::BT601));
+
+        // Data partition B/C NAL units (types 3 and 4) do not carry a slice
+        // header and must not alter the active matrix.
+        let mut partition_bc = Vec::new();
+        push_avcc_nal(&mut partition_bc, &[0x63, 0xff, 0xff]);
+        push_avcc_nal(&mut partition_bc, &[0x64, 0xff, 0xff]);
+        assert_eq!(colour.update_sample(&partition_bc), Some(Matrix::BT601));
+
+        // Once a slice actually references PPS 1 -> SPS 1, BT.709 becomes active.
+        let mut switch_sample = Vec::new();
+        push_avcc_nal(&mut switch_sample, &slice_pps1);
+        assert_eq!(colour.update_sample(&switch_sample), Some(Matrix::BT709));
+
+        // Switching back to a slice referencing PPS 0 -> SPS 0 restores BT.601.
+        let mut back_to_pps0 = Vec::new();
+        push_avcc_nal(&mut back_to_pps0, &slice_pps0);
+        assert_eq!(colour.update_sample(&back_to_pps0), Some(Matrix::BT601));
+    }
+
+    #[test]
+    fn hd_bt601_video_preserves_bt601_colours_through_picture() {
+        use openh264::encoder::{Encoder, EncoderConfig, VuiConfig};
+        use openh264::formats::YUVSlices;
+
+        let (width, height) = (1280usize, 720usize);
+        // Solid limited-range BT.601 red: (Y=81, U=90, V=240).
+        let y = vec![81u8; width * height];
+        let u = vec![90u8; (width / 2) * (height / 2)];
+        let v = vec![240u8; (width / 2) * (height / 2)];
+        let source = YUVSlices::new((&y, &u, &v), (width, height), (width, width / 2, width / 2));
+
+        let mut encoder = Encoder::with_api_config(
+            openh264::OpenH264API::from_source(),
+            EncoderConfig::new().vui(VuiConfig::bt601()),
+        )
+        .expect("bt601 encoder");
+        let bitstream = encoder.encode(&source).expect("encode hd bt601 frame");
+        let annex_b = bitstream.to_vec();
+
+        // Split SPS, PPS, and slice NAL units from OpenH264's Annex-B output.
+        fn strip_start(nal: &[u8]) -> &[u8] {
+            nal.strip_prefix(&[0, 0, 0, 1])
+                .or_else(|| nal.strip_prefix(&[0, 0, 1]))
+                .unwrap_or(nal)
+        }
+        let mut sps = Vec::new();
+        let mut pps = Vec::new();
+        let mut avcc_sample = Vec::new();
+        for l in 0..bitstream.num_layers() {
+            let layer = bitstream.layer(l).unwrap();
+            for n in 0..layer.nal_count() {
+                let raw = strip_start(layer.nal_unit(n).unwrap());
+                match raw.first().map(|b| b & 0x1f) {
+                    Some(7) => sps = raw.to_vec(),
+                    Some(8) => pps = raw.to_vec(),
+                    _ => {
+                        avcc_sample.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+                        avcc_sample.extend_from_slice(raw);
+                    }
+                }
+            }
+        }
+        assert!(!sps.is_empty() && !pps.is_empty() && !avcc_sample.is_empty());
+
+        // Real OpenH264 SPS with VuiConfig::bt601() parses to BT.601.
+        let declared = Matrix::from_sps(&sps);
+        assert_eq!(declared, Some(Matrix::BT601));
+
+        // Direct `picture()` call with the declared matrix preserves BT.601 red,
+        // whereas falling back to `Matrix::for_size` (BT.709) shifts green upward.
+        let mut decoder = openh264::decoder::Decoder::new().expect("decoder");
+        let decoded = decoder
+            .decode(&annex_b)
+            .expect("decode")
+            .expect("decoded yuv");
+        let image = picture(&decoded, 0, MAX_SIDE, declared).expect("bt601 picture");
+        let px = image.pixels()[image.pixels().len() / 2];
+        assert!(
+            px.r() >= 250 && px.g() <= 5 && px.b() <= 5,
+            "expected BT.601 red through picture(), got {px:?}"
+        );
+        let fallback = picture(&decoded, 0, MAX_SIDE, None).expect("fallback picture");
+        let shifted = fallback.pixels()[fallback.pixels().len() / 2];
+        assert!(
+            shifted.g() >= 18,
+            "expected HD size fallback (BT.709) to shift BT.601 red green channel, got {shifted:?}"
+        );
+
+        // Full MP4 decode path: an HD BT.601 MP4 decodes with BT.601 colours.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hd-bt601.mp4");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = mp4::Mp4Writer::write_start(
+            std::io::BufWriter::new(file),
+            &mp4::Mp4Config {
+                major_brand: str::parse("isom").unwrap(),
+                minor_version: 512,
+                compatible_brands: vec![
+                    str::parse("isom").unwrap(),
+                    str::parse("iso2").unwrap(),
+                    str::parse("avc1").unwrap(),
+                    str::parse("mp41").unwrap(),
+                ],
+                timescale: 1000,
+            },
+        )
+        .unwrap();
+        writer
+            .add_track(&mp4::TrackConfig::from(mp4::AvcConfig {
+                width: width as u16,
+                height: height as u16,
+                seq_param_set: sps,
+                pic_param_set: pps,
+            }))
+            .unwrap();
+        writer
+            .write_sample(
+                1,
+                &mp4::Mp4Sample {
+                    start_time: 0,
+                    duration: 40,
+                    rendering_offset: 0,
+                    is_sync: true,
+                    bytes: mp4::Bytes::from(avcc_sample),
+                },
+            )
+            .unwrap();
+        writer.write_end().unwrap();
+        drop(writer);
+
+        let deliveries = collect(&path, Duration::ZERO);
+        let frame = deliveries
+            .iter()
+            .find_map(|delivery| match delivery {
+                Delivery::Frame(_, image) => Some(image),
+                _ => None,
+            })
+            .expect("decoded HD BT.601 MP4 frame");
+        let mp4_px = frame.pixels()[frame.pixels().len() / 2];
+        assert!(
+            mp4_px.r() >= 250 && mp4_px.g() <= 5 && mp4_px.b() <= 5,
+            "expected BT.601 red from HD BT.601 MP4, got {mp4_px:?}"
+        );
+
+        // Sanity check: OpenH264 SPS with VuiConfig::bt709() parses to BT.709.
+        let mut encoder_709 = Encoder::with_api_config(
+            openh264::OpenH264API::from_source(),
+            EncoderConfig::new().vui(VuiConfig::bt709()),
+        )
+        .expect("bt709 encoder");
+        let bs_709 = encoder_709.encode(&source).expect("encode bt709");
+        let mut sps_709 = None;
+        for l in 0..bs_709.num_layers() {
+            let layer = bs_709.layer(l).unwrap();
+            for n in 0..layer.nal_count() {
+                let raw = strip_start(layer.nal_unit(n).unwrap());
+                if raw.first().is_some_and(|b| (b & 0x1f) == 7) {
+                    sps_709 = Some(raw.to_vec());
+                }
+            }
+        }
+        assert_eq!(
+            Matrix::from_sps(&sps_709.expect("bt709 sps")),
+            Some(Matrix::BT709)
+        );
+    }
+
+    #[test]
+    fn in_band_sps_updates_colour_matrix_over_avcc() {
+        use openh264::encoder::{Encoder, EncoderConfig, VuiConfig};
+        use openh264::formats::YUVSlices;
+
+        // End-to-end MP4 decode:
+        // - avcC declares BT.709 (SPS 0 / PPS 0)
+        // - sample 1 carries in-band SPS 0 (BT.601) + PPS 0 + IDR slice (pps 0)
+        //   plus an unreferenced SPS 1 (BT.709): active matrix must be BT.601.
+        // - sample 2 carries in-band SPS 0 without VUI colour info + PPS 0 + IDR
+        //   slice (pps 0): active matrix must clear to `None`, falling back to
+        //   BT.709 for 1280x720 HD frames.
+        let (width, height) = (1280usize, 720usize);
+        // Solid limited-range BT.601 red: (Y=81, U=90, V=240).
+        let y = vec![81u8; width * height];
+        let u = vec![90u8; (width / 2) * (height / 2)];
+        let v = vec![240u8; (width / 2) * (height / 2)];
+        let source = YUVSlices::new((&y, &u, &v), (width, height), (width, width / 2, width / 2));
+
+        fn strip_start(nal: &[u8]) -> &[u8] {
+            nal.strip_prefix(&[0, 0, 0, 1])
+                .or_else(|| nal.strip_prefix(&[0, 0, 1]))
+                .unwrap_or(nal)
+        }
+        let encode_in_band = |vui: Option<VuiConfig>| {
+            let mut config = EncoderConfig::new();
+            if let Some(vui) = vui {
+                config = config.vui(vui);
+            }
+            let mut encoder =
+                Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
+                    .expect("encoder");
+            let bs = encoder.encode(&source).expect("encode");
+            let mut sps = Vec::new();
+            let mut pps = Vec::new();
+            let mut avcc = Vec::new();
+            for l in 0..bs.num_layers() {
+                let layer = bs.layer(l).unwrap();
+                for n in 0..layer.nal_count() {
+                    let raw = strip_start(layer.nal_unit(n).unwrap());
+                    match raw.first().map(|b| b & 0x1f) {
+                        Some(7) => sps = raw.to_vec(),
+                        Some(8) => pps = raw.to_vec(),
+                        _ => {}
+                    }
+                    push_avcc_nal(&mut avcc, raw);
+                }
+            }
+            (sps, pps, avcc)
+        };
+
+        let (sps_601, _pps_601, mut sample_601) = encode_in_band(Some(VuiConfig::bt601()));
+        let (sps_709, pps_709, _sample_709) = encode_in_band(Some(VuiConfig::bt709()));
+        let (sps_no_vui, _pps_no_vui, sample_no_vui) = encode_in_band(None);
+        assert_eq!(parse_sps(&sps_601), Some((0, Some(Matrix::BT601))));
+        assert_eq!(parse_sps(&sps_709), Some((0, Some(Matrix::BT709))));
+        assert_eq!(parse_sps(&sps_no_vui), Some((0, None)));
+
+        // Announce an unreferenced SPS 1 (BT.709) in sample 1; the slice still
+        // references PPS 0 -> SPS 0 (BT.601), so BT.601 must stay active.
+        let mut sample_601_with_unused_sps1 = Vec::new();
+        push_avcc_nal(
+            &mut sample_601_with_unused_sps1,
+            &synthetic_sps_with_id(1, 66, false, Some(Some(1)), None),
+        );
+        sample_601_with_unused_sps1.append(&mut sample_601);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in-band-sps.mp4");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = mp4::Mp4Writer::write_start(
+            std::io::BufWriter::new(file),
+            &mp4::Mp4Config {
+                major_brand: str::parse("isom").unwrap(),
+                minor_version: 512,
+                compatible_brands: vec![
+                    str::parse("isom").unwrap(),
+                    str::parse("iso2").unwrap(),
+                    str::parse("avc1").unwrap(),
+                    str::parse("mp41").unwrap(),
+                ],
+                timescale: 1000,
+            },
+        )
+        .unwrap();
+        writer
+            .add_track(&mp4::TrackConfig::from(mp4::AvcConfig {
+                width: width as u16,
+                height: height as u16,
+                seq_param_set: sps_709,
+                pic_param_set: pps_709,
+            }))
+            .unwrap();
+        writer
+            .write_sample(
+                1,
+                &mp4::Mp4Sample {
+                    start_time: 0,
+                    duration: 40,
+                    rendering_offset: 0,
+                    is_sync: true,
+                    bytes: mp4::Bytes::from(sample_601_with_unused_sps1),
+                },
+            )
+            .unwrap();
+        writer
+            .write_sample(
+                1,
+                &mp4::Mp4Sample {
+                    start_time: 40,
+                    duration: 40,
+                    rendering_offset: 0,
+                    is_sync: true,
+                    bytes: mp4::Bytes::from(sample_no_vui),
+                },
+            )
+            .unwrap();
+        writer.write_end().unwrap();
+        drop(writer);
+
+        let frames: Vec<_> = collect(&path, Duration::ZERO)
+            .into_iter()
+            .filter_map(|delivery| match delivery {
+                Delivery::Frame(_, image) => Some(image),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames.len(), 2, "expected 2 decoded frames");
+
+        let px_601 = frames[0].pixels()[frames[0].pixels().len() / 2];
+        assert!(
+            px_601.r() >= 250 && px_601.g() <= 5 && px_601.b() <= 5,
+            "expected active SPS 0 (BT.601) to stay active despite unreferenced SPS 1 (BT.709), got {px_601:?}"
+        );
+        let px_fallback_709 = frames[1].pixels()[frames[1].pixels().len() / 2];
+        assert!(
+            px_fallback_709.g() >= 18,
+            "expected VUI-less replacement SPS 0 to clear BT.601 override and use HD BT.709 fallback, got {px_fallback_709:?}"
+        );
+    }
+
+    #[test]
+    fn rgb_image_preserves_hd_camera_bt601_colours() {
+        let (width, height) = (1280usize, 720usize);
+        let mut rgb = vec![0u8; width * height * 3];
+        for row in 0..height {
+            for col in 0..width {
+                let colour = if col < 426 {
+                    [255, 0, 0]
+                } else if col < 852 {
+                    [0, 255, 0]
+                } else {
+                    [0, 0, 255]
+                };
+                let at = (row * width + col) * 3;
+                rgb[at..at + 3].copy_from_slice(&colour);
+            }
+        }
+        let i420 = crate::camera::to_i420(crate::camera::Pixel::Rgb, &rgb, width, height).unwrap();
+        let image = rgb_image(
+            &i420.y,
+            &i420.u,
+            &i420.v,
+            (width, width / 2, width / 2),
+            (width, height),
+            (width, height),
+            0,
+        );
+        let near = |px: egui::Color32, expected: [u8; 3]| {
+            px.r().abs_diff(expected[0]) <= 3
+                && px.g().abs_diff(expected[1]) <= 3
+                && px.b().abs_diff(expected[2]) <= 3
+        };
+        let mid = height / 2 * width;
+        assert!(
+            near(image.pixels()[mid + 100], [255, 0, 0]),
+            "red shifted: {:?}",
+            image.pixels()[mid + 100]
+        );
+        assert!(
+            near(image.pixels()[mid + 640], [0, 255, 0]),
+            "green shifted: {:?}",
+            image.pixels()[mid + 640]
+        );
+        assert!(
+            near(image.pixels()[mid + 1100], [0, 0, 255]),
+            "blue shifted: {:?}",
+            image.pixels()[mid + 1100]
+        );
+    }
+
+    #[test]
+    fn repaint_delay_scales_by_playback_speed() {
+        let frame = Duration::from_millis(32);
+        assert_eq!(repaint_delay(Some(frame), 1.0), Duration::from_millis(32));
+        assert_eq!(repaint_delay(Some(frame), 2.0), Duration::from_millis(16));
+        assert_eq!(
+            repaint_delay(Some(Duration::from_millis(30)), 1.5),
+            Duration::from_millis(20)
+        );
+        // Clamped to [4 ms, TICK], and falls back to TICK when the queue is empty.
+        assert_eq!(
+            repaint_delay(Some(Duration::from_millis(2)), 2.0),
+            Duration::from_millis(4)
+        );
+        assert_eq!(repaint_delay(Some(Duration::from_millis(100)), 1.0), TICK);
+        assert_eq!(repaint_delay(None, 2.0), TICK);
+        // Non-positive, non-finite, and extreme rates never panic.
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(repaint_delay(Some(frame), bad), frame);
+        }
+        assert_eq!(repaint_delay(Some(frame), 1e-300), TICK);
+        assert_eq!(repaint_delay(Some(frame), 1e300), Duration::from_millis(4));
     }
 
     #[test]
@@ -2193,6 +4257,23 @@ mod tests {
     }
 
     #[test]
+    fn reorder_remove_drops_failed_sample_without_shifting_later_matrices() {
+        let mut order = Reorder::default();
+        let s0 = order.push(100, Some(Matrix::BT601));
+        let s1 = order.push(200, Some(Matrix::BT601));
+        let _s2 = order.push(300, Some(Matrix::BT709));
+        // A failed decode on s1 drops only its pending entry so s2's BT.709
+        // matrix stays aligned with its own picture.
+        order.remove(s1);
+        assert_eq!(order.pop(), Some((100, Some(Matrix::BT601))));
+        assert_eq!(order.pop(), Some((300, Some(Matrix::BT709))));
+        assert_eq!(order.pop(), None);
+        // Removing an already-popped sequence is a harmless no-op.
+        order.remove(s0);
+        assert_eq!(order.pop(), None);
+    }
+
+    #[test]
     fn the_sound_seeks_to_where_the_video_starts() {
         let whole = sound_decoder(Path::new(SAMPLE), Duration::ZERO).unwrap();
         let rate = f64::from(rodio::Source::sample_rate(&whole).get());
@@ -2208,5 +4289,378 @@ mod tests {
             (missing - 1.0).abs() < 0.05,
             "a second in left {missing} s less"
         );
+    }
+
+    #[test]
+    fn volume_slider_clamps_preserves_level_across_mute_and_restores_on_unmute() {
+        let mut player = Player::new(Waker::default());
+        assert!(!player.muted());
+        assert_eq!(player.volume(), 1.0);
+
+        player.set_volume(0.35);
+        assert!(!player.muted());
+        assert!((player.volume() - 0.35).abs() < f32::EPSILON);
+
+        // Muting zeroes effective volume, and unmuting restores 0.35.
+        player.toggle_mute();
+        assert!(player.muted());
+        assert_eq!(player.volume(), 0.0);
+        player.toggle_mute();
+        assert!(!player.muted());
+        assert!((player.volume() - 0.35).abs() < f32::EPSILON);
+
+        // Dragging down to 0.0 mutes while keeping 0.35 for a later unmute click.
+        player.set_volume(0.0);
+        assert!(player.muted());
+        assert_eq!(player.volume(), 0.0);
+        player.toggle_mute();
+        assert!(!player.muted());
+        assert!((player.volume() - 0.35).abs() < f32::EPSILON);
+
+        // Clamping & NaN safety.
+        player.set_volume(1.8);
+        assert!((player.volume() - 1.0).abs() < f32::EPSILON);
+        player.set_volume(f32::NAN);
+        assert!(player.muted());
+        assert_eq!(player.volume(), 0.0);
+        player.set_volume(0.6);
+        assert!(!player.muted());
+        assert!((player.volume() - 0.6).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn unscaled_conversion_matches_scalar_across_widths_heights_strides_and_boundaries() {
+        let boundaries: &[u8] = &[0, 16, 128, 235, 240, 255];
+
+        // Direct row-level parity between paired and single-pixel conversion across all 216 boundary triples.
+        let mut row_y = Vec::new();
+        let mut row_u = Vec::new();
+        let mut row_v = Vec::new();
+        for &y_val in boundaries {
+            for &u_val in boundaries {
+                for &v_val in boundaries {
+                    row_y.push(y_val);
+                    row_y.push(y_val.wrapping_add(1));
+                    row_u.push(u_val);
+                    row_v.push(v_val);
+                }
+            }
+        }
+        let mut fast = Vec::with_capacity(row_y.len());
+        let mut scalar = Vec::with_capacity(row_y.len());
+        convert_row_unscaled(&row_y, &row_u, &row_v, &mut fast, Matrix::BT601);
+        for (i, &y) in row_y.iter().enumerate() {
+            scalar.push(Matrix::BT601.rgb(y.into(), row_u[i / 2].into(), row_v[i / 2].into()));
+        }
+        assert_eq!(fast, scalar);
+
+        // Full convert() parity across odd/SIMD-boundary widths, odd/even heights, and padded strides.
+        for width in [1usize, 2, 3, 15, 16, 17, 31, 32, 33, 47, 64, 65] {
+            for height in [1usize, 3, 4] {
+                let y_stride = width + 7;
+                let chroma_w = width.div_ceil(2);
+                let c_stride = chroma_w + 5;
+                let chroma_h = height.div_ceil(2);
+                let mut y = vec![0xA5u8; y_stride * height];
+                let mut u = vec![0x5Au8; c_stride * chroma_h];
+                let mut v = vec![0x3Cu8; c_stride * chroma_h];
+                for row in 0..height {
+                    for col in 0..width {
+                        let idx = row * width + col;
+                        y[row * y_stride + col] = if idx < boundaries.len() {
+                            boundaries[idx]
+                        } else {
+                            ((row * 17 + col * 11) & 0xFF) as u8
+                        };
+                    }
+                }
+                for crow in 0..chroma_h {
+                    for ccol in 0..chroma_w {
+                        let idx = crow * chroma_w + ccol;
+                        u[crow * c_stride + ccol] = if idx < boundaries.len() {
+                            boundaries[idx]
+                        } else {
+                            ((crow * 29 + ccol * 13 + 31) & 0xFF) as u8
+                        };
+                        v[crow * c_stride + ccol] = if idx < boundaries.len() {
+                            boundaries[(idx + 2) % boundaries.len()]
+                        } else {
+                            ((crow * 19 + ccol * 23 + 97) & 0xFF) as u8
+                        };
+                    }
+                }
+                let planes = Planes {
+                    y: &y,
+                    u: &u,
+                    v: &v,
+                    strides: (y_stride, c_stride, c_stride),
+                    size: (width, height),
+                };
+                let image = convert(&planes, (width, height), 0, Matrix::BT601);
+                assert_eq!(image.resolution(), [width, height]);
+                let pixels = image.pixels();
+                for row in 0..height {
+                    let crow = row / 2;
+                    for col in 0..width {
+                        let expected = Matrix::BT601.rgb(
+                            i32::from(y[row * y_stride + col]),
+                            i32::from(u[crow * c_stride + col / 2]),
+                            i32::from(v[crow * c_stride + col / 2]),
+                        );
+                        assert_eq!(
+                            pixels[row * width + col],
+                            expected,
+                            "mismatch at ({col}, {row}) for {width}x{height}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_and_scaled_conversions_match_reference() {
+        let (width, height) = (17usize, 5usize);
+        let (y_stride, c_stride) = (24usize, 12usize);
+        let chroma_w = width.div_ceil(2);
+        let chroma_h = height.div_ceil(2);
+        let mut y = vec![0u8; y_stride * height];
+        let mut u = vec![0u8; c_stride * chroma_h];
+        let mut v = vec![0u8; c_stride * chroma_h];
+        for row in 0..height {
+            for col in 0..width {
+                y[row * y_stride + col] = ((row * 31 + col * 13 + 16) & 0xFF) as u8;
+            }
+        }
+        for crow in 0..chroma_h {
+            for ccol in 0..chroma_w {
+                u[crow * c_stride + ccol] = ((crow * 43 + ccol * 17 + 40) & 0xFF) as u8;
+                v[crow * c_stride + ccol] = ((crow * 23 + ccol * 29 + 90) & 0xFF) as u8;
+            }
+        }
+        let planes = Planes {
+            y: &y,
+            u: &u,
+            v: &v,
+            strides: (y_stride, c_stride, c_stride),
+            size: (width, height),
+        };
+        // Unscaled, downscaled, and upscaled across all 4 quarter turns (plus wraparound).
+        for out in [(width, height), (7, 4), (25, 9)] {
+            let (out_w, out_h) = out;
+            let scaling = out != (width, height);
+            for turns in 0..6u8 {
+                let image = convert(&planes, out, turns, Matrix::BT601);
+                let norm = turns & 3;
+                let turned = if norm % 2 == 1 {
+                    [out_h, out_w]
+                } else {
+                    [out_w, out_h]
+                };
+                assert_eq!(image.resolution(), turned);
+                let mut expected = vec![egui::Color32::BLACK; out_w * out_h];
+                for oy in 0..out_h {
+                    let sy = if scaling {
+                        (oy * height / out_h).min(height - 1)
+                    } else {
+                        oy
+                    };
+                    let below = (sy + 1).min(height - 1);
+                    for ox in 0..out_w {
+                        let sx = if scaling {
+                            (ox * width / out_w).min(width - 1)
+                        } else {
+                            ox
+                        };
+                        let y_val = if scaling {
+                            let right = (sx + 1).min(width - 1);
+                            ((u32::from(y[sy * y_stride + sx])
+                                + u32::from(y[sy * y_stride + right])
+                                + u32::from(y[below * y_stride + sx])
+                                + u32::from(y[below * y_stride + right])
+                                + 2)
+                                / 4) as i32
+                        } else {
+                            i32::from(y[sy * y_stride + sx])
+                        };
+                        let (tx, ty) = match norm {
+                            1 => (out_h - 1 - oy, ox),
+                            2 => (out_w - 1 - ox, out_h - 1 - oy),
+                            3 => (oy, out_w - 1 - ox),
+                            _ => (ox, oy),
+                        };
+                        expected[ty * turned[0] + tx] = Matrix::BT601.rgb(
+                            y_val,
+                            i32::from(u[sy / 2 * c_stride + sx / 2]),
+                            i32::from(v[sy / 2 * c_stride + sx / 2]),
+                        );
+                    }
+                }
+                assert_eq!(
+                    image.pixels(),
+                    expected.as_slice(),
+                    "mismatch for out={out:?} turns={turns}"
+                );
+            }
+        }
+
+        // Degenerate zero-sized inputs return empty/black cleanly without panicking.
+        assert_eq!(
+            convert(&planes, (0, 4), 0, Matrix::BT601).resolution(),
+            [0, 4]
+        );
+        let empty = Planes {
+            y: &[],
+            u: &[],
+            v: &[],
+            strides: (0, 0, 0),
+            size: (0, 0),
+        };
+        let black = convert(&empty, (2, 2), 1, Matrix::BT601);
+        assert_eq!(black.resolution(), [2, 2]);
+        assert!(black.pixels().iter().all(|&p| p == egui::Color32::BLACK));
+    }
+
+    #[test]
+    fn convert_rejects_short_planes_invalid_strides_and_overflow_without_panicking() {
+        let y = [100u8; 16];
+        let u = [128u8; 4];
+        let v = [128u8; 4];
+
+        let bad_cases = [
+            // Short Y, U, and V slices.
+            Planes {
+                y: &y[..15],
+                u: &u,
+                v: &v,
+                strides: (4, 2, 2),
+                size: (4, 4),
+            },
+            Planes {
+                y: &y,
+                u: &u[..3],
+                v: &v,
+                strides: (4, 2, 2),
+                size: (4, 4),
+            },
+            Planes {
+                y: &y,
+                u: &u,
+                v: &v[..3],
+                strides: (4, 2, 2),
+                size: (4, 4),
+            },
+            // Stride narrower than width / chroma width.
+            Planes {
+                y: &y,
+                u: &u,
+                v: &v,
+                strides: (3, 2, 2),
+                size: (4, 4),
+            },
+            Planes {
+                y: &y,
+                u: &u,
+                v: &v,
+                strides: (4, 1, 2),
+                size: (4, 4),
+            },
+            Planes {
+                y: &y,
+                u: &u,
+                v: &v,
+                strides: (4, 2, 1),
+                size: (4, 4),
+            },
+            // Overflowing strides.
+            Planes {
+                y: &y,
+                u: &u,
+                v: &v,
+                strides: (usize::MAX, 2, 2),
+                size: (4, 4),
+            },
+            Planes {
+                y: &y,
+                u: &u,
+                v: &v,
+                strides: (4, usize::MAX, 2),
+                size: (4, 4),
+            },
+            Planes {
+                y: &y,
+                u: &u,
+                v: &v,
+                strides: (4, 2, usize::MAX),
+                size: (4, 4),
+            },
+        ];
+
+        for planes in bad_cases {
+            for out in [(4usize, 4usize), (2, 2)] {
+                for turns in 0..4u8 {
+                    let image = convert(&planes, out, turns, Matrix::BT601);
+                    let expected_res = if turns % 2 == 1 {
+                        [out.1, out.0]
+                    } else {
+                        [out.0, out.1]
+                    };
+                    assert_eq!(image.resolution(), expected_res);
+                    assert!(image.pixels().iter().all(|&p| p == egui::Color32::BLACK));
+                }
+            }
+        }
+
+        // Overflowing output dimensions return an empty image without panicking.
+        let valid = Planes {
+            y: &y,
+            u: &u,
+            v: &v,
+            strides: (4, 2, 2),
+            size: (4, 4),
+        };
+        let overflow = convert(&valid, (usize::MAX, 2), 0, Matrix::BT601);
+        assert_eq!(overflow.resolution(), [0, 0]);
+        assert!(overflow.pixels().is_empty());
+    }
+
+    #[test]
+    fn scaled_conversion_handles_widths_beyond_stack_column_table() {
+        // Exercises the >2048 heap fallback in `with_scale_cols`.
+        let (width, height) = (2052usize, 2usize);
+        let (out_w, out_h) = (2050usize, 2usize);
+        let chroma_w = width / 2;
+        let y: Vec<u8> = (0..width * height)
+            .map(|i| ((i * 13 + 16) & 0xFF) as u8)
+            .collect();
+        let u: Vec<u8> = (0..chroma_w).map(|c| ((c * 7 + 40) & 0xFF) as u8).collect();
+        let v: Vec<u8> = (0..chroma_w)
+            .map(|c| ((c * 11 + 90) & 0xFF) as u8)
+            .collect();
+        let planes = Planes {
+            y: &y,
+            u: &u,
+            v: &v,
+            strides: (width, chroma_w, chroma_w),
+            size: (width, height),
+        };
+        let image = convert(&planes, (out_w, out_h), 0, Matrix::BT601);
+        assert_eq!(image.resolution(), [out_w, out_h]);
+        for oy in 0..out_h {
+            let sy = (oy * height / out_h).min(height - 1);
+            let below = (sy + 1).min(height - 1);
+            for ox in [0, 1, 1024, 2048, 2049] {
+                let sx = (ox * width / out_w).min(width - 1);
+                let right = (sx + 1).min(width - 1);
+                let y_val = ((u32::from(y[sy * width + sx])
+                    + u32::from(y[sy * width + right])
+                    + u32::from(y[below * width + sx])
+                    + u32::from(y[below * width + right])
+                    + 2)
+                    / 4) as i32;
+                let expected = Matrix::BT601.rgb(y_val, i32::from(u[sx / 2]), i32::from(v[sx / 2]));
+                assert_eq!(image.pixels()[oy * out_w + ox], expected);
+            }
+        }
     }
 }

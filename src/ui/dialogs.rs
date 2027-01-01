@@ -12,6 +12,10 @@ pub(crate) fn modal_id() -> egui::Id {
     egui::Id::unique("dialog")
 }
 
+pub(crate) fn member_tag_field_id() -> egui::Id {
+    egui::Id::unique("member-tag-field")
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(dialog) = app.dialog.clone() else {
         return;
@@ -19,7 +23,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let palette = app.palette;
     let frame = Frame::new()
         .fill(palette.overlay)
-        .stroke(Stroke::new(1.0, palette.outline))
+        .stroke(palette.edge())
         .corner_radius(CornerRadius::same(theme::RADIUS + 4))
         .inner_margin(Margin::same(if matches!(dialog, Dialog::Forward { .. }) {
             12
@@ -27,16 +31,20 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             22
         }))
         .shadow(palette.modal_shadow());
+    let opened = super::anim::appear(ctx, modal_id(), super::anim::OPEN);
     let response = egui::Modal::new(modal_id())
-        .frame(frame)
-        .backdrop_color(palette.shadow)
+        .frame(super::anim::rising_frame(frame, opened))
+        .backdrop_color(palette.shadow.gamma_multiply(opened))
         .show(ctx, |ui| {
+            ui.multiply_opacity(opened);
             ui.set_width(match dialog {
                 Dialog::Shortcuts => shortcuts_width(ui.ctx().content_rect().width()),
                 Dialog::About => 380.0,
                 Dialog::ConfirmUnlink => 380.0,
                 Dialog::ConfirmRemoveAccount(_) => 380.0,
-                Dialog::ConfirmClearMediaCache(_) | Dialog::ConfirmClearCallLog(_) => 380.0,
+                Dialog::ConfirmClearMediaCache(_)
+                | Dialog::ConfirmClearCallLog(_)
+                | Dialog::ConfirmRemoveCallLogEntry { .. } => 380.0,
                 Dialog::ConfirmLeaveGroup(_) => 380.0,
                 Dialog::PairWithPhone => 380.0,
                 Dialog::NewContact => 380.0,
@@ -71,29 +79,104 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         .clamp(420.0, 760.0)
                         .min((width - 48.0).max(1.0))
                 }
-                Dialog::CreatePoll(_) => 420.0,
+                Dialog::CreatePoll(_) | Dialog::CreateEvent(_) => 420.0,
                 Dialog::SendLocation(_) => 420.0,
                 Dialog::PollResults { .. }
                 | Dialog::InteractiveList { .. }
                 | Dialog::MessageInfo { .. } => {
                     420.0_f32.min((ui.ctx().content_rect().width() - 64.0).max(180.0))
                 }
-                Dialog::Labels => 460.0,
+                Dialog::AnnouncementReplies { .. } => {
+                    460.0_f32.min((ui.ctx().content_rect().width() - 64.0).max(1.0))
+                }
+                Dialog::Labels => {
+                    500.0_f32.min((ui.ctx().content_rect().width() - 64.0).max(240.0))
+                }
                 Dialog::AddGroupMembers(_) => 420.0,
                 Dialog::ConfirmResetInviteLink(_)
                 | Dialog::ConfirmRemoveMember { .. }
                 | Dialog::ConfirmCallWithoutProxy { .. }
                 | Dialog::ConfirmJoinCallLink { .. } => 380.0,
+                Dialog::ConfirmUnlinkCommunitySubgroup { .. }
+                | Dialog::ConfirmDeactivateCommunity(_)
+                | Dialog::ConfirmRemoveCommunityMember { .. } => {
+                    380.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(200.0))
+                }
+                Dialog::CreateCommunity
+                | Dialog::LinkCommunityGroups(_)
+                | Dialog::CreateCommunitySubgroup(_)
+                | Dialog::EditCommunityInfo(_)
+                | Dialog::AddCommunityMembers(_)
+                | Dialog::CommunityMembers(_) => {
+                    440.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(200.0))
+                }
+                Dialog::EditMemberTag { .. } => {
+                    340.0_f32.min((ui.ctx().content_rect().width() - 56.0).max(1.0))
+                }
             });
             ui.spacing_mut().item_spacing.y = 8.0;
             // Mirrored, the dialog's rows start at its right: egui lays a
             // horizontal row out from the side its parent aligns to.
             super::mirror::column(ui, |ui| match dialog {
+                Dialog::CreateEvent(chat) => {
+                    let locale = app.locale;
+                    ui.heading(crate::i18n::gettext(locale, "Create event").as_ref());
+                    let busy = app
+                        .calendar_sending
+                        .contains(&(chat.clone(), String::new()));
+                    ui.add_enabled_ui(!busy, |ui| {
+                        let draft = &mut app.calendar_draft;
+                        for (label, field) in [
+                            ("Event name", &mut draft.name),
+                            ("Start (YYYY-MM-DD HH:MM, local time)", &mut draft.start),
+                            ("Location", &mut draft.location),
+                            ("Description", &mut draft.description),
+                        ] {
+                            let response = crate::bidi::label(
+                                ui,
+                                crate::i18n::gettext(locale, label).as_ref(),
+                            );
+                            ui.text_edit_singleline(field).labelled_by(response.id);
+                        }
+                        let ready = !draft.name.trim().is_empty()
+                            && draft.start_time().is_some_and(|at| at > crate::util::now());
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(crate::i18n::gettext(locale, "Cancel").as_ref())
+                                .clicked()
+                            {
+                                app.actions.push(Action::CloseDialog);
+                            }
+                            if ui
+                                .add_enabled(
+                                    ready,
+                                    egui::Button::new(
+                                        crate::i18n::gettext(locale, "Create").as_ref(),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                app.actions.push(Action::SendEvent(chat));
+                            }
+                        });
+                    });
+                }
                 Dialog::CreatePoll(chat) => super::polls::create(app, ui, &chat),
                 Dialog::SendLocation(chat) => super::locations::send(app, ui, &chat),
                 Dialog::PollResults { chat, message } => {
                     super::polls::results(app, ui, &chat, &message)
                 }
+                Dialog::AnnouncementReplies {
+                    chat,
+                    message,
+                    target_reply,
+                } => super::conversation::announcement_replies(
+                    app,
+                    ui,
+                    &chat,
+                    &message,
+                    target_reply.as_deref(),
+                ),
                 Dialog::InteractiveList {
                     chat,
                     message,
@@ -105,6 +188,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::ConfirmUnlink => confirm_unlink(app, ui),
                 Dialog::ConfirmRemoveAccount(id) => confirm_remove(app, ui, id),
                 Dialog::ConfirmClearMediaCache(id) => confirm_clear_media(app, ui, id),
+                Dialog::ConfirmRemoveCallLogEntry {
+                    account,
+                    chat,
+                    message,
+                } => confirm_remove_call_log_entry(app, ui, account, chat, message),
                 Dialog::ConfirmClearCallLog(id) => confirm_clear_call_log(app, ui, id),
                 Dialog::ConfirmLeaveGroup(id) => confirm_leave_group(app, ui, &id),
                 Dialog::PairWithPhone => pair_with_phone(app, ui),
@@ -161,6 +249,33 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::ConfirmCallWithoutProxy { chat, video, proxy } => {
                     confirm_call_without_proxy(app, ui, chat, video, proxy)
                 }
+                Dialog::EditMemberTag { chat, draft } => edit_member_tag(app, ui, &chat, draft),
+                Dialog::CreateCommunity => super::communities::create_dialog(app, ui),
+                Dialog::LinkCommunityGroups(community) => {
+                    super::communities::link_groups_dialog(app, ui, &community)
+                }
+                Dialog::CreateCommunitySubgroup(community) => {
+                    super::communities::create_subgroup_dialog(app, ui, &community)
+                }
+                Dialog::ConfirmUnlinkCommunitySubgroup {
+                    community,
+                    subgroup,
+                } => super::communities::confirm_unlink_dialog(app, ui, &community, &subgroup),
+                Dialog::ConfirmDeactivateCommunity(community) => {
+                    super::communities::confirm_deactivate_dialog(app, ui, &community)
+                }
+                Dialog::EditCommunityInfo(community) => {
+                    super::communities::edit_info_dialog(app, ui, &community)
+                }
+                Dialog::AddCommunityMembers(community) => {
+                    super::communities::add_members_dialog(app, ui, &community)
+                }
+                Dialog::ConfirmRemoveCommunityMember { community, member } => {
+                    super::communities::confirm_remove_member_dialog(app, ui, &community, &member)
+                }
+                Dialog::CommunityMembers(community) => {
+                    super::communities::members_dialog(app, ui, &community)
+                }
                 Dialog::ConfirmJoinCallLink {
                     token,
                     video,
@@ -179,6 +294,103 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     if response.should_close() {
         app.actions.push(Action::CloseDialog);
+    }
+}
+
+fn edit_member_tag(app: &mut App, ui: &mut egui::Ui, chat: &str, mut draft: String) {
+    use crate::group_admin::MemberTagFailure;
+
+    let palette = app.palette;
+    let locale = app.locale;
+    let row = app.chat(chat);
+    let owner = row.and_then(|row| row.editable_member_tag_owner(&app.our_ids()));
+    let current = row
+        .and_then(|row| row.member_tag(owner?))
+        .unwrap_or_default()
+        .to_owned();
+    let available = owner.is_some();
+    let saving = app.member_tag_saving.contains(chat);
+    let connected = app.link.is_connected();
+    let title_text = if current.is_empty() {
+        crate::i18n::gettext(locale, "Add member tag")
+    } else {
+        crate::i18n::gettext(locale, "Edit member tag")
+    };
+    title(ui, app, title_text.as_ref());
+    let hint = crate::i18n::gettext(locale, "Member tag");
+    let field = ui.add_enabled(
+        !saving,
+        egui::TextEdit::singleline(&mut draft)
+            .id(member_tag_field_id())
+            .bidi_hint_text(ui, hint.as_ref(), theme::regular(14.0))
+            .font(theme::regular(14.0))
+            .desired_width(f32::INFINITY),
+    );
+    ui.ctx()
+        .accesskit_node_builder(field.id, |node| node.set_label(hint.as_ref()));
+    let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    if !saving && ui.memory(|memory| memory.focused().is_none()) {
+        field.request_focus();
+    }
+    let tag = draft.trim();
+    let valid = crate::model::valid_member_tag(tag);
+    let note = if !valid {
+        MemberTagFailure::Invalid.message(locale)
+    } else if saving {
+        crate::i18n::gettext(locale, "Saving…")
+    } else if !available {
+        MemberTagFailure::Unavailable.message(locale)
+    } else if !connected {
+        MemberTagFailure::Offline.message(locale)
+    } else {
+        crate::i18n::gettext(locale, "Everyone in this group can see your tag.")
+    };
+    theme::paragraph(ui, note, theme::regular(12.5), palette.secondary);
+    let ready = connected && available && !saving;
+    let can_save = ready && valid && !tag.is_empty() && tag != current;
+    ui.with_layout(
+        Layout::right_to_left(Align::Center).with_main_wrap(true),
+        |ui| {
+            let save = crate::i18n::gettext(locale, "Save");
+            let clicked = ui
+                .add_enabled_ui(can_save, |ui| {
+                    theme::pill_button(ui, &palette, save.as_ref(), true)
+                })
+                .inner
+                .clicked();
+            if can_save && (clicked || enter) {
+                app.actions.push(Action::SaveMemberTag {
+                    chat: chat.to_owned(),
+                    tag: tag.to_owned(),
+                });
+            }
+            let dismiss = if saving {
+                crate::i18n::gettext(locale, "Close")
+            } else {
+                crate::i18n::gettext(locale, "Cancel")
+            };
+            if theme::pill_button(ui, &palette, dismiss.as_ref(), false).clicked() {
+                app.actions.push(Action::CloseDialog);
+            }
+            if !current.is_empty() {
+                let remove = crate::i18n::gettext(locale, "Remove tag");
+                if ui
+                    .add_enabled_ui(ready, |ui| {
+                        theme::pill_button(ui, &palette, remove.as_ref(), false)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    app.actions.push(Action::SaveMemberTag {
+                        chat: chat.to_owned(),
+                        tag: String::new(),
+                    });
+                }
+            }
+        },
+    );
+    if let Some(Dialog::EditMemberTag { draft: text, .. }) = &mut app.dialog {
+        *text = draft;
     }
 }
 
@@ -348,11 +560,14 @@ fn interactive_option(
                 }),
         );
     }
-    ui.painter().circle_stroke(
-        egui::pos2(rect.right() - 18.0, rect.center().y),
-        7.0,
-        Stroke::new(1.5, palette.secondary),
-    );
+    let center = egui::pos2(rect.right() - 18.0, rect.center().y);
+    if palette.borderless {
+        ui.painter()
+            .circle_filled(center, 7.0, palette.surface_active);
+    } else {
+        ui.painter()
+            .circle_stroke(center, 7.0, Stroke::new(1.5, palette.secondary));
+    }
     theme::reveal_focus(&response);
     let pos = rect.min + vec2(10.0, 10.0);
     title.paint(ui, pos, palette.text);
@@ -537,10 +752,30 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
     }
     let needle = crate::util::search_key(app.new_chat_search.trim());
     let contacts = contact_choices(app, &needle);
-    let offer_self = app.offers_self(&needle);
+    let number = crate::util::international_phone(&app.new_chat_search);
+    let own_number = app.me.as_deref().and_then(crate::model::phone_of);
+    let searching_for_self = number.as_deref().is_some_and(|n| Some(n) == own_number);
+    let offer_self = app.offers_self(number.as_deref().unwrap_or(&needle));
+    // A typed number that no listed person has can still be messaged, as on
+    // the phone: WhatsApp checks it and opens its chat without saving it.
+    let typed_number = number.filter(|digits| {
+        !(searching_for_self && offer_self)
+            && !contacts
+                .iter()
+                .any(|contact| crate::model::phone_of(contact) == Some(digits.as_str()))
+    });
     let link = crate::target::parse_link(&app.new_chat_search);
     if let Some(request) = link.clone().filter(|_| open_first) {
         super::chats::open_link(app, request);
+    } else if searching_for_self && offer_self && open_first {
+        app.actions.push(Action::MessageYourself);
+    } else if contacts.is_empty()
+        && !offer_self
+        && open_first
+        && !app.new_contact_pending
+        && let Some(digits) = &typed_number
+    {
+        app.actions.push(message_number(digits));
     } else if let Some(id) = contacts
         .first()
         .filter(|_| open_first && !needle.is_empty())
@@ -560,7 +795,7 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
     } else if contacts.is_empty() && !offer_self {
         1
     } else {
-        contacts.len() + usize::from(offer_self)
+        contacts.len() + usize::from(offer_self) + usize::from(typed_number.is_some())
     };
     let rows = 2 + listed;
     let spacing = ui.spacing().item_spacing.y;
@@ -587,6 +822,16 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
             let add_contact = crate::i18n::gettext(app.locale, "Add contact");
             if super::chats::action_row(app, ui, Icon::Plus, &add_contact).clicked() {
                 app.actions.push(Action::ShowDialog(Dialog::NewContact));
+            }
+            if let Some(digits) = &typed_number {
+                let label = crate::i18n::gettext(app.locale, "Message {number}")
+                    .replace("{number}", &crate::util::phone(digits));
+                let row = ui.add_enabled_ui(!app.new_contact_pending, |ui| {
+                    super::chats::action_row(app, ui, Icon::MessageCircle, &label)
+                });
+                if row.inner.clicked() {
+                    app.actions.push(message_number(digits));
+                }
             }
             if offer_self {
                 super::chats::self_row(app, ui);
@@ -633,7 +878,16 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
         });
 }
 
-/// Picks one of the reader's contacts to send to a chat as a contact card.
+/// Checks a typed number with WhatsApp and opens its chat, saving nothing.
+fn message_number(digits: &str) -> Action {
+    Action::NewContact {
+        phone: digits.to_owned(),
+        first: String::new(),
+        last: String::new(),
+        to_phone: None,
+    }
+}
+/// Keep the ordered selection across searches and send it in one message.
 fn send_contact(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     if let Some(contact) = app.send_contact_picked.clone() {
         confirm_send_contact(app, ui, chat, &contact);
@@ -660,55 +914,100 @@ fn send_contact(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     let needle = crate::util::search_key(app.send_contact_search.trim());
     let contacts: Vec<_> = shareable_contacts(app, &needle)
         .into_iter()
-        .filter(|contact| contact != chat)
+        .filter(|id| id != chat)
         .collect();
     let list_height = (ui.ctx().content_rect().height() - 280.0).clamp(100.0, 420.0);
     egui::ScrollArea::vertical()
         .id_salt("send-contact-list")
         .max_height(list_height)
         .auto_shrink([false, true])
-        .show(ui, |ui| {
-            if contacts.is_empty() {
-                theme::text(
-                    ui,
-                    crate::i18n::gettext(app.locale, "No matching contacts"),
-                    theme::regular(13.0),
-                    palette.secondary,
-                );
-            }
-            // As in New chat, rows far from view only take their room, and
-            // those near it stay for Tab to reach.
-            let near = ui.clip_rect().expand2(vec2(0.0, list_height));
-            for contact in contacts {
-                let row = Rect::from_min_size(
-                    ui.cursor().min,
-                    vec2(ui.available_width(), theme::ROW_HEIGHT),
-                );
-                if !near.intersects(row) {
-                    ui.allocate_space(row.size());
-                    continue;
-                }
-                let name = app.display_name(&contact);
-                let detail = crate::model::phone_of(&contact).map(crate::util::phone);
-                let clicked = ui
-                    .push_id(&contact, |ui| {
-                        let row = super::chats::person_row(
-                            app,
-                            ui,
-                            &contact,
-                            &name,
-                            detail.as_deref(),
-                            false,
-                        );
-                        row.clicked()
-                    })
-                    .inner;
-                if clicked {
-                    app.actions.push(Action::PickContact(contact));
+        .show_rows(ui, theme::ROW_HEIGHT, contacts.len(), |ui, rows| {
+            for id in &contacts[rows] {
+                let name = app.display_name(id);
+                let phone = crate::model::phone_of(id).map(crate::util::phone);
+                let mut picked = app.selected_contacts.contains(id);
+                let before = picked;
+                ui.push_id(id, |ui| {
+                    let size = vec2(ui.available_width(), theme::ROW_HEIGHT);
+                    ui.allocate_ui_with_layout(size, crate::rtl::start(ui, Align::Center), |ui| {
+                        ui.visuals_mut().widgets.inactive.bg_stroke =
+                            Stroke::new(1.0, palette.secondary);
+                        let check = ui.checkbox(&mut picked, "");
+                        check.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::CheckBox,
+                                true,
+                                picked,
+                                format!("{} {name}", crate::i18n::gettext(app.locale, "Select")),
+                            )
+                        });
+                        let row =
+                            super::chats::person_row(app, ui, id, &name, phone.as_deref(), false);
+                        let label = phone
+                            .as_ref()
+                            .map_or_else(|| name.clone(), |n| format!("{name}, {n}"));
+                        row.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::Button, true, picked, &label)
+                        });
+                        if row.clicked() {
+                            if app.selected_contacts.is_empty() {
+                                app.actions.push(Action::PickContact(id.clone()));
+                            } else {
+                                picked = !picked;
+                            }
+                        }
+                    });
+                });
+                if before != picked {
+                    if picked {
+                        app.selected_contacts.push(id.clone());
+                    } else {
+                        app.selected_contacts.retain(|picked| picked != id);
+                    }
                 }
             }
         });
-    cancel_row(app, ui);
+    if contacts.is_empty() {
+        theme::text(
+            ui,
+            crate::i18n::gettext(app.locale, "No matching contacts"),
+            theme::regular(13.0),
+            palette.secondary,
+        );
+    }
+    ui.add_space(10.0);
+    crate::rtl::wrapped_row(ui, |ui| {
+        if theme::pill_button(
+            ui,
+            &palette,
+            &crate::i18n::gettext(app.locale, "Cancel"),
+            false,
+        )
+        .clicked()
+        {
+            app.actions.push(Action::CloseDialog);
+        }
+        let count = app.selected_contacts.len();
+        let label = format!("{} ({count})", crate::i18n::gettext(app.locale, "Send"));
+        if count == 0 {
+            ui.disable();
+        }
+        if theme::pill_button(ui, &palette, &label, true).clicked() {
+            let contacts = std::mem::take(&mut app.selected_contacts)
+                .into_iter()
+                .map(|id| {
+                    let name = app.card_name(&id);
+                    (id, name)
+                })
+                .collect();
+            app.actions.push(Action::SendContacts {
+                account: app.account().id.clone(),
+                chat: chat.to_owned(),
+                contacts,
+            });
+            app.actions.push(Action::CloseDialog);
+        }
+    });
 }
 
 /// Asks before sending the picked contact's number, naming who gets it.
@@ -785,31 +1084,28 @@ fn confirm_send_contact(app: &mut App, ui: &mut egui::Ui, chat: &str, contact: &
 /// one-to-one chats, without ourselves or a locked chat, matching `needle`
 /// (a `search_key`) by name or number.
 pub(super) fn contact_choices(app: &App, needle: &str) -> Vec<String> {
-    people(app, needle, |_, chat| !chat.is_some_and(|chat| chat.locked))
+    matching_contacts(app, needle, |_, chat| !chat.is_some_and(|c| c.locked))
 }
 
-/// The people Send contact offers: saved contacts, and people with an unlocked
-/// one-to-one chat. A chat lock hides the conversation, not an address-book
-/// entry, and someone only seen in a group is not offered.
+/// A saved address-book entry can be shared even when its chat is locked.
+/// Someone seen only in a group is not offered.
 pub(crate) fn shareable_contacts(app: &App, needle: &str) -> Vec<String> {
-    people(app, needle, |contact, chat| {
-        chat.is_some_and(|chat| !chat.locked)
+    matching_contacts(app, needle, |contact, chat| {
+        chat.is_some_and(|c| !c.locked)
             || contact
-                .and_then(|contact| contact.full_name.as_deref())
+                .and_then(|c| c.full_name.as_deref())
                 .is_some_and(|name| !name.is_empty())
     })
 }
 
-/// The contacts and one-to-one chats with a phone number, without ourselves,
-/// that `offered` accepts and `needle` matches, by name.
-fn people(
+fn matching_contacts(
     app: &App,
     needle: &str,
     offered: impl Fn(Option<&crate::model::Contact>, Option<&crate::model::Chat>) -> bool,
 ) -> Vec<String> {
+    let number = phone_needle(needle).or_else(|| number_query(needle));
     use std::collections::HashMap;
 
-    let number = number_query(needle);
     let me = app.me.as_deref();
     let chats: HashMap<&str, &crate::model::Chat> = app
         .chats
@@ -819,10 +1115,10 @@ fn people(
     let mut choices: Vec<(String, String)> = Vec::new();
     let mut consider =
         |id: &str, contact: Option<&crate::model::Contact>, chat: Option<&crate::model::Chat>| {
-            if crate::model::phone_of(id).is_none() || me == Some(id) {
+            let Some(phone) = crate::model::phone_of(id) else {
                 return;
-            }
-            if !offered(contact, chat) {
+            };
+            if me == Some(id) || !offered(contact, chat) {
                 return;
             }
             let display = contact
@@ -841,7 +1137,6 @@ fn people(
                     })
                     .map(|chat| chat.name.clone())
                 });
-            let phone = crate::model::phone_of(id).unwrap_or_default();
             let key = match &display {
                 Some(name) => app.folded_key(name),
                 None => format!("+{phone}"),
@@ -850,13 +1145,10 @@ fn people(
                 let named = display
                     .as_ref()
                     .is_some_and(|_| crate::util::search_matches(&key, needle));
-                let matched_phone = if display.is_some() {
-                    phone.contains(needle)
-                } else {
-                    phone_fallback_matches(app, phone, needle)
-                } || number
+                let matched_phone = number
                     .as_deref()
-                    .is_some_and(|digits| phone.contains(digits));
+                    .is_some_and(|digits| phone.contains(digits))
+                    || (display.is_none() && crate::util::phone_title_matches(phone, needle));
                 if !named && !matched_phone {
                     return;
                 }
@@ -879,34 +1171,17 @@ fn people(
     choices.into_iter().map(|(_, id)| id).collect()
 }
 
-/// Whether an unnamed phone contact matches `needle` by its displayed number.
-/// Digit queries need no formatting; a formatted query formats only numbers
-/// whose raw digits contain its digit words in order.
-fn phone_fallback_matches(app: &App, phone: &str, needle: &str) -> bool {
-    if phone.contains(needle) || needle == "+" {
-        return true;
-    }
-    if !needle
+/// The digits of a search typed as a number, such as "+33 6 51-47", so it
+/// finds the person whose number holds them; `None` for a name.
+fn phone_needle(needle: &str) -> Option<String> {
+    let phone_like = needle
         .chars()
-        .all(|c| c.is_ascii_digit() || c.is_whitespace() || c.is_ascii_punctuation())
-    {
-        return false;
+        .all(|character| character.is_ascii_digit() || " +-().".contains(character));
+    if !phone_like {
+        return None;
     }
-    let mut rest = phone;
-    for part in needle.split(|c: char| c.is_whitespace() || c.is_ascii_punctuation()) {
-        if part.is_empty() {
-            continue;
-        }
-        if !part.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        let Some(at) = rest.find(part) else {
-            return false;
-        };
-        rest = &rest[at + part.len()..];
-    }
-    let formatted = crate::util::phone(phone);
-    app.name_matches(&formatted, needle)
+    let digits: String = needle.chars().filter(char::is_ascii_digit).collect();
+    (digits.len() >= 3).then_some(digits)
 }
 
 /// The digits of a query written as a phone number, such as `+55 (11) 9000-0000`.
@@ -1008,6 +1283,9 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
     ui.add_space(4.0);
 
     let needle = crate::util::search_key(app.forward_search.trim());
+    // Spread uncached titles over frames so the first keystroke stays responsive.
+    let mut started = None;
+    let mut pending = false;
     // Keep indices so only rows on screen copy the participant lists.
     let mut chats: Vec<usize> = (0..app.chats.len())
         .filter(|&index| {
@@ -1015,7 +1293,18 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
             if !forwardable(chat) || app.blocklist.contains(&chat.id) {
                 return false;
             }
-            needle.is_empty() || forward_matches(app, chat, &forward_title(app, chat), &needle)
+            if needle.is_empty() {
+                return true;
+            }
+            if let Some(title) = app.forward_titles.borrow().get(&chat.id) {
+                return forward_matches(app, chat, title, &needle);
+            }
+            let start = started.get_or_insert_with(std::time::Instant::now);
+            if start.elapsed() >= std::time::Duration::from_millis(4) {
+                pending = true;
+                return false;
+            }
+            forward_matches(app, chat, &forward_title(app, chat), &needle)
         })
         .collect();
     chats.sort_by_key(|&index| std::cmp::Reverse(app.chats[index].last_activity));
@@ -1119,7 +1408,10 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
                     app.actions.push(Action::ToggleForwardRecipient(id));
                 }
             }
-            if chats.is_empty() {
+            if pending {
+                ui.ctx().request_repaint();
+                ui.spinner();
+            } else if chats.is_empty() {
                 theme::text(
                     ui,
                     crate::i18n::gettext(app.locale, "No writable chats found"),
@@ -1350,8 +1642,9 @@ fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
         app,
         &crate::i18n::gettext(app.locale, "Keyboard shortcuts"),
     );
+    let rows = super::keys::shortcuts(app.settings.keyboard_hints);
     // Reserve enough width for the longest shortcut before laying out the rows.
-    let keys_width = super::keys::SHORTCUTS
+    let keys_width = rows
         .iter()
         .map(|(keys, _)| {
             ui.painter()
@@ -1387,20 +1680,24 @@ fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
             ui.horizontal_top(|ui| {
                 ui.add_space(bar_room);
                 ui.spacing_mut().item_spacing.x = SHORTCUTS_GUTTER;
-                for rows in super::keys::SHORTCUTS.chunks(per_column) {
-                    ui.allocate_ui_with_layout(vec2(column, 0.0), super::mirror::down(ui), |ui| {
-                        ui.set_width(column);
-                        ui.spacing_mut().item_spacing = vec2(18.0, 8.0);
-                        for (keys, what) in rows {
-                            shortcut_row(
-                                ui,
-                                &palette,
-                                keys_width,
-                                keys,
-                                &super::keys::does(locale, what),
-                            );
-                        }
-                    });
+                for chunk in rows.chunks(per_column) {
+                    ui.allocate_ui_with_layout(
+                        vec2(column, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(column);
+                            ui.spacing_mut().item_spacing = vec2(18.0, 8.0);
+                            for (keys, what) in chunk {
+                                shortcut_row(
+                                    ui,
+                                    &palette,
+                                    keys_width,
+                                    keys,
+                                    &super::keys::does(locale, what),
+                                );
+                            }
+                        },
+                    );
                 }
             });
         });
@@ -1968,6 +2265,31 @@ fn confirm_unlink(app: &mut App, ui: &mut egui::Ui) {
         )],
         &crate::i18n::gettext(locale, "Unlink"),
         [Action::Unlink],
+    );
+}
+
+fn confirm_remove_call_log_entry(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    account: crate::model::AccountId,
+    chat: crate::model::ChatId,
+    message: String,
+) {
+    let locale = app.locale;
+    confirm_destructive(
+        app,
+        ui,
+        &crate::i18n::gettext(locale, "Delete this call from history?"),
+        &[&crate::i18n::gettext(
+            locale,
+            "This removes only this call from the Calls list on this computer. The entry in the chat and the history on your phone stay.",
+        )],
+        &crate::i18n::gettext(locale, "Delete"),
+        [Action::RemoveCallLogEntry {
+            account,
+            chat,
+            message,
+        }],
     );
 }
 
@@ -2718,11 +3040,16 @@ pub(super) fn danger_button(ui: &mut egui::Ui, app: &mut App, label: &str) -> eg
         } else {
             palette.danger
         };
+        let ink = if theme::contrast(fill, egui::Color32::WHITE) >= 4.5 {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::BLACK
+        };
         ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
-        ui.painter().galley(
+        ui.painter().galley_with_override_text_color(
             rect.center() - galley.size() / 2.0,
             galley,
-            egui::Color32::WHITE,
+            ink,
         );
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2730,6 +3057,21 @@ pub(super) fn danger_button(ui: &mut egui::Ui, app: &mut App, label: &str) -> eg
 
 #[cfg(test)]
 mod tests {
+    /// A search typed as a number finds the person whose number holds its
+    /// digits, whatever the plus, spaces or dashes; a name is not one.
+    #[test]
+    fn a_number_typed_with_its_plus_and_spaces_is_searched_by_digits() {
+        assert_eq!(
+            super::phone_needle("+33 6 51-47"),
+            Some("3365147".to_owned())
+        );
+        assert_eq!(
+            super::phone_needle("+33651479808"),
+            Some("33651479808".to_owned())
+        );
+        assert_eq!(super::phone_needle("benjamin"), None);
+        assert_eq!(super::phone_needle("+3"), None);
+    }
     /// An app over a temporary home the caller keeps alive for the test.
     fn forward_app() -> (tempfile::TempDir, crate::app::App) {
         let root = tempfile::tempdir().unwrap();
@@ -2803,7 +3145,13 @@ mod tests {
         for search in ["", "sim", "simo"] {
             app.forward_search = search.into();
             let mut times = Vec::new();
-            while times.len() < 30 {
+            while times.len() < 30
+                || (search == "sim" && app.forward_titles.borrow().len() < app.chats.len())
+            {
+                assert!(
+                    times.len() <= app.chats.len(),
+                    "forward search stopped making progress"
+                );
                 // The warm search phase hovers the drawn rows and keeps one of
                 // them selected every few frames, as a reader picking
                 // recipients does.

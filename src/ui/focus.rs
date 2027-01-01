@@ -1,6 +1,6 @@
 //! Deliberate Tab navigation for the main chat view. Message text and chat rows
-//! remain pointer/accessibility targets; phone links and mentions join the primary cycle, and
-//! the message list as a whole is one stop.
+//! remain pointer and accessibility targets. Phone links, mentions and announcement reply
+//! counts join the primary cycle, and the message list as a whole is one stop.
 
 use egui::{Context, FocusDirection, Id, Response};
 
@@ -16,11 +16,20 @@ pub enum Stop {
     ReviewRemove(usize),
     ReviewAdd,
     ReviewEdit,
+    ReviewQuality(bool),
     ReviewClose,
+    /// A staged video's play button, the stage itself, or Open file when
+    /// the review cannot show it.
+    ReviewPlay,
+    ReviewSeek,
+    ReviewSpeed,
+    ReviewSound,
     MessageLink(u32),
-    /// The chat header's Search, then the search pane's controls in reading
-    /// order. The arrows walk its results from the field.
+    /// The chat header's Search, then the community switcher (when present),
+    /// then the search pane's controls in reading order. The arrows walk its
+    /// results from the field.
     ChatSearch,
+    CommunitySwitcher,
     ChatSearchClose,
     ChatSearchDate,
     ChatSearchField,
@@ -34,13 +43,18 @@ pub enum Stop {
     InfoControl(u8),
     /// The link that asks the phone for an empty or short chat's history.
     HistoryLink,
+    RecoverHistory,
+    CancelHistoryRecovery,
     /// The open chat's message list: one stop, the arrows walk its messages.
     Messages,
+    /// Announcement reply counts, in conversation order.
+    AnnouncementReplies(usize),
     /// The rail on the left, top to bottom, then the list header's Back
     /// and buttons. Show the chat list takes the rail's top while the
     /// list is hidden, and keeps Hide the chat list's place in the order.
     Chats,
     Calls,
+    GroupsTab,
     Updates,
     Communities,
     AllUnread,
@@ -52,8 +66,12 @@ pub enum Stop {
     Back,
     ClearCallLog,
     NewChat,
+    MarkAllRead,
+    RefreshCommunities,
     Sidebar,
     Search,
+    SearchType(u8),
+    FilterScrollLeft,
     /// The first chip, All, on the chat list and on the Calls page.
     All,
     /// The Calls page's Missed chip.
@@ -63,9 +81,12 @@ pub enum Stop {
     Favorites,
     Groups,
     Channels,
+    FilterScrollRight,
+    LabelScrollLeft,
     /// One chip in the label row, by its position among the labels.
     Label(u8),
     ManageLabels,
+    LabelScrollRight,
     /// Interactive controls inside the Communities list and overview pane.
     CommunityBack,
     CommunityList(u16),
@@ -128,6 +149,18 @@ pub(crate) fn message_link(response: Response) -> Response {
             .map_or(0, |index| index.saturating_add(1))
     });
     response.tab_stop(Stop::MessageLink(index))
+}
+
+/// Register reply counts in draw order, including those for earlier announcements.
+pub(crate) fn announcement_replies(response: Response) -> Response {
+    let index = response.ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Order>(order_id())
+            .controls
+            .iter()
+            .filter(|(stop, _)| matches!(stop, Stop::AnnouncementReplies(_)))
+            .count()
+    });
+    response.tab_stop(Stop::AnnouncementReplies(index))
 }
 
 /// The widget last registered for `stop`, such as an icon button without

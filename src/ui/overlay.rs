@@ -2,7 +2,7 @@
 //! reader attached: the dialogs, the media viewer, the sticker view, the
 //! picture cropper and the emoji and reaction pickers. Opened, an overlay
 //! takes focus in the first pass that shows it, on its first control (the
-//! editor's on "Keep changes") unless it put focus on one of its own, so
+//! cropper's on "Keep this crop") unless it put focus on one of its own, so
 //! the reader never lands on the window in between, nor on the menu item
 //! that opened it on the way. Closed, a dialog, the viewer, the sticker view
 //! or the cropper gives focus back to where it was when it opened, such as
@@ -24,8 +24,10 @@ use crate::model::{ChatId, Dialog, Page};
 /// dialog that opens another, of any kind, takes focus again.
 #[derive(Clone, PartialEq, Debug)]
 enum Overlay {
+    QuickSwitcher,
     Dialog(Dialog),
     Viewer,
+    Pdf,
     Editor,
     Sticker,
     Reactions,
@@ -36,8 +38,10 @@ impl Overlay {
     /// The layer the overlay is drawn on: its `Modal` or `Area` id.
     fn layer(&self) -> Id {
         match self {
+            Self::QuickSwitcher => super::quick_switcher::area_id(),
             Self::Dialog(_) => super::dialogs::modal_id(),
             Self::Viewer => super::image_preview::modal_id(),
+            Self::Pdf => super::pdf_preview::modal_id(),
             Self::Editor => super::image_editor::area_id(),
             Self::Sticker => super::image_preview::sticker_modal_id(),
             Self::Reactions => super::picker::reaction_area_id(),
@@ -53,9 +57,10 @@ impl Overlay {
     }
 
     /// The control focus enters on, when it is not the first one: the
-    /// editor's "Keep changes", so Enter keeps the edit as it always has.
+    /// cropper's "Keep this crop", so Enter keeps the crop as it always has.
     fn entry(&self, ctx: &egui::Context) -> Option<Id> {
         match self {
+            Self::QuickSwitcher => Some(super::quick_switcher::search_id()),
             Self::Editor => {
                 ctx.data(|data| data.get_temp::<Id>(super::image_editor::keep_note_id()))
             }
@@ -76,6 +81,8 @@ struct Opened {
     /// Where the opener was: a chat or page changed since has moved on.
     chat: Option<ChatId>,
     page: Page,
+    /// The staged attachment that opened the editor, if this is the editor.
+    editor_target: Option<crate::app::AttachmentId>,
     /// Whether focus has gone into the overlay.
     entered: bool,
 }
@@ -97,9 +104,13 @@ fn handed_back_id() -> Id {
 }
 
 fn current(app: &App) -> Option<Overlay> {
-    // The cropper covers everything, and takes the keys first.
-    if app.picture_edit.is_some() {
+    // The Quick-Switcher floats above everything (including the media viewer).
+    if app.quick_switcher.open {
+        Some(Overlay::QuickSwitcher)
+    } else if app.picture_edit.is_some() {
         Some(Overlay::Editor)
+    } else if app.pdf_preview.is_some() {
+        Some(Overlay::Pdf)
     } else if app.image_preview.is_some() {
         Some(Overlay::Viewer)
     } else if app.sticker_view.is_some() {
@@ -160,13 +171,23 @@ pub fn settle(app: &mut App, ctx: &egui::Context) {
         && before.followed
         && followed(ctx)
         && before.overlay.returns()
+        && !(before.overlay == Overlay::QuickSwitcher && app.focus_composer)
         && before.chat == app.open_chat
         && before.page == app.page
+        && (before.overlay != Overlay::Editor
+            || before
+                .editor_target
+                .is_some_and(|target| app.staged_at(target).is_some()))
         && let Some(opener) = before.opener
-        && ctx.viewport(|viewport| viewport.this_pass.widgets.contains(opener))
     {
         app.focus_composer = false;
-        ctx.memory_mut(|memory| memory.request_focus(opener));
+        if ctx.viewport(|viewport| viewport.this_pass.widgets.contains(opener)) {
+            ctx.memory_mut(|memory| memory.request_focus(opener));
+        } else {
+            // An embedded editor replaces the attachment review in this
+            // pass. Draw the review again before returning focus to its button.
+            ctx.request_discard("return focus after the attachment review is drawn");
+        }
         ctx.data_mut(|data| data.insert_temp(returned_id(), opener));
     }
     // The cropper follows focus as it was asked for: a file opens it frames
@@ -185,12 +206,25 @@ pub fn settle(app: &mut App, ctx: &egui::Context) {
     let opened = now.map(|overlay| match &before {
         Some(before) => Opened {
             followed: follows(&overlay, app),
+            editor_target: (overlay == Overlay::Editor)
+                .then(|| app.picture_edit.as_ref().map(|edit| edit.target))
+                .flatten(),
             overlay,
             entered: false,
             ..before.clone()
         },
         None => {
-            let opener = ctx.memory(|memory| memory.focused());
+            let opener = if overlay == Overlay::Editor {
+                ctx.data_mut(|data| {
+                    let id = super::image_editor::opener_note_id();
+                    let opener = data.get_temp::<Id>(id);
+                    data.remove::<Id>(id);
+                    opener
+                })
+                .or_else(|| ctx.memory(|memory| memory.focused()))
+            } else {
+                ctx.memory(|memory| memory.focused())
+            };
             // Opened by a menu's item: focus stays on the item, drawn in this
             // pass, and the menu's list is what focus comes back to.
             if let Some((list, Some(item))) = handed_back
@@ -201,6 +235,9 @@ pub fn settle(app: &mut App, ctx: &egui::Context) {
             }
             Opened {
                 followed: follows(&overlay, app),
+                editor_target: (overlay == Overlay::Editor)
+                    .then(|| app.picture_edit.as_ref().map(|edit| edit.target))
+                    .flatten(),
                 overlay,
                 opener,
                 chat: app.open_chat.clone(),
@@ -226,16 +263,27 @@ pub fn settle(app: &mut App, ctx: &egui::Context) {
 /// no control focus; the pass that shows it is asked for at once, in the
 /// same frame, and focus stays where it was until then.
 pub fn finish(ctx: &egui::Context) {
+    let opened = ctx.data(|data| data.get_temp::<Opened>(opened_id()));
     if let Some(opener) = ctx.data(|data| data.get_temp::<Id>(returned_id())) {
-        ctx.data_mut(|data| data.remove::<Id>(returned_id()));
-        if ctx.memory(|memory| memory.focused()).is_none()
-            && ctx.viewport(|viewport| viewport.this_pass.widgets.contains(opener))
-        {
-            ctx.memory_mut(|memory| memory.request_focus(opener));
+        if ctx.viewport(|viewport| viewport.this_pass.widgets.contains(opener)) {
+            ctx.data_mut(|data| data.remove::<Id>(returned_id()));
+            let focused = ctx.memory(|memory| memory.focused());
+            if focused.is_none_or(|focused| {
+                !ctx.viewport(|viewport| viewport.this_pass.widgets.contains(focused))
+            }) {
+                ctx.memory_mut(|memory| memory.request_focus(opener));
+            }
+            return;
         }
-        return;
+        // A new overlay may appear before the old opener is drawn again.
+        // Its first control must still be allowed to take focus.
+        if opened.is_some() {
+            ctx.data_mut(|data| data.remove::<Id>(returned_id()));
+        } else {
+            return;
+        }
     }
-    let Some(mut opened) = ctx.data(|data| data.get_temp::<Opened>(opened_id())) else {
+    let Some(mut opened) = opened else {
         return;
     };
     // Entered once, it is entered again only when focus is gone, such as
@@ -287,4 +335,34 @@ pub fn finish(ctx: &egui::Context) {
         opened.entered = true;
     }
     ctx.data_mut(|data| data.insert_temp(opened_id(), opened));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_return_opener_does_not_block_a_new_overlay() {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|data| {
+            data.insert_temp(returned_id(), returned_id().with("removed-attachment"));
+            data.insert_temp(
+                opened_id(),
+                Opened {
+                    overlay: Overlay::Picker,
+                    followed: false,
+                    opener: None,
+                    chat: None,
+                    page: Page::Chats,
+                    editor_target: None,
+                    entered: false,
+                },
+            );
+        });
+        finish(&ctx);
+        assert!(
+            ctx.data(|data| data.get_temp::<Id>(returned_id()))
+                .is_none()
+        );
+    }
 }

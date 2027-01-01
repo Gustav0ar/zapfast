@@ -963,7 +963,7 @@ mod tests {
         app.chat_search_hits = app
             .conversations
             .get(&other)
-            .map(|conversation| conversation.messages.clone())
+            .map(|conversation| conversation.messages.to_vec())
             .unwrap_or_default();
         for _ in 0..3 {
             frame(&mut app, &mut tour, &ctx, Vec::new());
@@ -1825,6 +1825,7 @@ mod tests {
             "Follow system",
             "Light",
             "Dark",
+            "WhatsApp",
             "Alucard",
             "Catppuccin Latte",
             "Catppuccin",
@@ -1864,7 +1865,7 @@ mod tests {
             );
         }
         for _ in 0..20 {
-            if tour.labels.contains_key("Follow system") {
+            if tour.labels.contains_key("Catppuccin") {
                 break;
             }
             frame(
@@ -1883,8 +1884,6 @@ mod tests {
                 ],
             );
         }
-        // Back at the top, Catppuccin is in full view (Nord can sit at the
-        // menu's cut edge now that it lists more palettes).
         click(&mut app, &mut tour, &ctx, "Catppuccin");
         assert_eq!(
             app.settings.custom_theme.as_deref(),
@@ -1895,6 +1894,25 @@ mod tests {
             egui::Color32::from_rgb(0x1e, 0x1e, 0x2e)
         );
         click(&mut app, &mut tour, &ctx, "Catppuccin");
+        // Scroll the reopened menu all the way back to the top so Follow system
+        // sits cleanly inside the popup viewport, not partially clipped.
+        for _ in 0..10 {
+            frame(
+                &mut app,
+                &mut tour,
+                &ctx,
+                vec![
+                    Event::PointerMoved(menu_pos),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, 60.0),
+                        modifiers: Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                    },
+                ],
+            );
+        }
         click(&mut app, &mut tour, &ctx, "Follow system");
         assert!(app.settings.custom_theme.is_none());
         assert_eq!(app.settings.theme, ThemeChoice::System);

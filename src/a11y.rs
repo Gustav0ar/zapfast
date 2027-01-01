@@ -15,6 +15,10 @@ pub struct MessageLabel<'a> {
     pub unread: bool,
     /// Display name, or the translated "You".
     pub sender: &'a str,
+    /// The member tag shown beside a group sender's name.
+    pub sender_tag: Option<&'a str>,
+    /// The username or visible phone number shown in the sender's header.
+    pub sender_detail: Option<&'a str>,
     /// `content_description(..)`.
     pub body: &'a str,
     /// `crate::util::clock(timestamp)`.
@@ -112,6 +116,12 @@ pub fn message_label(locale: Locale, label: &MessageLabel<'_>) -> String {
         parts.push(pgettext_with_fallback(locale, "message status", "Unread").into_owned());
     }
     parts.push(spoken(without_push_marker(label.sender)));
+    if let Some(tag) = label.sender_tag {
+        parts.push(spoken(tag));
+    }
+    if let Some(detail) = label.sender_detail {
+        parts.push(spoken(detail));
+    }
     parts.push(spoken(label.body));
     parts.push(label.time.to_owned());
     if let Some(status) = label.status {
@@ -195,6 +205,7 @@ pub fn content_description(locale: Locale, content: &Content, text: &str) -> Str
     };
     let seconds = |seconds: &Option<u32>| seconds.map(crate::util::duration).unwrap_or_default();
     match content {
+        Content::Calendar(event) => event.name.clone(),
         Content::Text { .. } => text.to_owned(),
         Content::Interactive { card, .. } => {
             if let Some(name) = content.document_name() {
@@ -342,6 +353,20 @@ pub fn call_description(locale: Locale, entry: &crate::ui::calls::Entry) -> Stri
     parts.join(", ")
 }
 
+/// The preview itself still opens the link, so retries live in the message menu.
+pub fn preview_failure(locale: Locale, preview: &crate::model::LinkPreview) -> Option<String> {
+    let image = preview.image.as_ref()?;
+    (image.path.is_none() && matches!(image.state, crate::model::MediaState::Failed(_))).then(
+        || {
+            gettext(
+                locale,
+                "Preview image download failed. Choose {download} from the message menu to retry.",
+            )
+            .replace("{download}", &gettext(locale, "Download"))
+        },
+    )
+}
+
 /// Where an attachment stands when its file is not simply there to open, or
 /// `None` once it is downloaded. `auto` says a download will start by itself,
 /// so there is nothing to report yet. Failures read the text the bubble shows
@@ -349,6 +374,10 @@ pub fn call_description(locale: Locale, entry: &crate::ui::calls::Entry) -> Stri
 pub fn attachment_state(locale: Locale, content: &Content, auto: bool) -> Option<String> {
     use crate::model::MediaState;
     let media = match content {
+        Content::Text {
+            preview: Some(preview),
+            ..
+        } => return preview_failure(locale, preview),
         Content::Image { media, .. }
         | Content::Video { media, .. }
         | Content::Audio { media, .. }
@@ -480,6 +509,8 @@ mod tests {
             notices: &[],
             unread: false,
             sender: "Ahmed",
+            sender_tag: None,
+            sender_detail: None,
             body: "see you at 5",
             time: "10:32 PM",
             status: None,

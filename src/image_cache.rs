@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 pub(crate) const BUDGET: usize = 48 * 1024 * 1024;
 
 /// What an image counts against [`BUDGET`] until its decoder reports its size
-/// ([`sized`]): one still loading, or one decoded by egui_extras' own loaders
-/// (GIF, WebP, SVG). 96 such images fill the budget.
+/// ([`Registry::sized`]): one still loading, or one decoded by egui_extras' own loaders
+/// (GIF, animated WebP, SVG). 96 such images fill the budget.
 const UNSIZED: usize = BUDGET / 96;
 
 struct Entry {
@@ -51,9 +51,9 @@ impl Entry {
 }
 
 #[derive(Clone, Default)]
-struct Registry(Arc<Mutex<HashMap<String, Entry>>>);
+pub(crate) struct Registry(Arc<Mutex<HashMap<String, Entry>>>);
 
-fn registry(ctx: &egui::Context) -> Registry {
+pub(crate) fn registry(ctx: &egui::Context) -> Registry {
     ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Registry>(egui::Id::unique("image-cache"))
             .clone()
@@ -144,13 +144,13 @@ pub(crate) fn is_default_resident(ctx: &egui::Context, uri: &str) -> bool {
         })
 }
 
-/// Returns a resident scaled copy of `file_uri` (preferring the largest decoded
-/// copy, then the most recently drawn), without updating its recency or
-/// triggering a load.
-pub(crate) fn resident_scaled(ctx: &egui::Context, file_uri: &str) -> Option<String> {
+/// Returns resident scaled copies of `file_uri` ordered from largest decoded
+/// copy to smallest (breaking ties by most recently drawn), without updating
+/// recency or triggering a load.
+pub(crate) fn resident_scaled_candidates(ctx: &egui::Context, file_uri: &str) -> Vec<String> {
     ctx.data(|data| data.get_temp::<Registry>(egui::Id::unique("image-cache")))
-        .and_then(|registry| {
-            registry
+        .map(|registry| {
+            let mut entries: Vec<(String, usize, u64)> = registry
                 .0
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -160,9 +160,19 @@ pub(crate) fn resident_scaled(ctx: &egui::Context, file_uri: &str) -> Option<Str
                         && crate::bounded_image::file_of(key) == file_uri
                         && key.as_str() != file_uri
                 })
-                .max_by_key(|(_, entry)| (entry.bytes.unwrap_or(0), entry.frame))
-                .map(|(key, _)| key.clone())
+                .map(|(key, entry)| (key.clone(), entry.bytes.unwrap_or(0), entry.frame))
+                .collect();
+            entries.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
+            entries.into_iter().map(|(key, _, _)| key).collect()
         })
+        .unwrap_or_default()
+}
+
+/// Returns a resident scaled copy of `file_uri` (preferring the largest decoded
+/// copy, then the most recently drawn), without updating its recency or
+/// triggering a load.
+pub(crate) fn resident_scaled(ctx: &egui::Context, file_uri: &str) -> Option<String> {
+    resident_scaled_candidates(ctx, file_uri).into_iter().next()
 }
 
 /// Drops `uri` from the residency table without clearing loader-side caches,
@@ -185,14 +195,64 @@ pub(crate) fn untrack(ctx: &egui::Context, uri: &str) {
     }
 }
 
-/// Records how many bytes of pixels the image under `uri` decoded to, so
-/// [`sweep`] can weigh it. The decoder calls this off the UI thread; an image
-/// forgotten while it decoded stays forgotten.
-pub fn sized(ctx: &egui::Context, uri: &str, bytes: usize) {
-    let registry = registry(ctx);
-    let mut entries = registry.0.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(entry) = entries.get_mut(uri) {
-        entry.bytes = Some(bytes);
+impl Registry {
+    /// Only a decoder still holding the current request may update its size.
+    pub(crate) fn sized(&self, uri: &str, bytes: usize) {
+        if let Some(entry) = self
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(uri)
+        {
+            entry.bytes = Some(bytes);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self, uri: &str) -> Option<usize> {
+        self.0.lock().unwrap().get(uri)?.bytes
+    }
+}
+
+/// Layout measurements are cheap to retain after evicting a picture's pixels.
+#[derive(Clone, Default)]
+struct PictureSizes(HashMap<egui::Id, (egui::Vec2, u64)>);
+
+pub fn size(ctx: &egui::Context, uri: &str) -> Option<egui::Vec2> {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| {
+        let sizes = data.get_temp_mut_or_default::<PictureSizes>(egui::Id::NULL);
+        let (size, used) = sizes.0.get_mut(&egui::Id::unique(uri))?;
+        *used = frame;
+        Some(*size)
+    })
+}
+
+pub fn record_size(ctx: &egui::Context, uri: &str, size: egui::Vec2) {
+    const MAX_SIZES: usize = 1024;
+    let frame = ctx.cumulative_frame_nr();
+    let changed = ctx.data_mut(|data| {
+        let sizes = &mut data
+            .get_temp_mut_or_default::<PictureSizes>(egui::Id::NULL)
+            .0;
+        let key = egui::Id::unique(uri);
+        if let Some((old_size, used)) = sizes.get_mut(&key) {
+            *used = frame;
+            return std::mem::replace(old_size, size) != size;
+        }
+        if sizes.len() >= MAX_SIZES
+            && let Some(oldest) = sizes
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| *key)
+        {
+            sizes.remove(&oldest);
+        }
+        sizes.insert(key, (size, frame));
+        true
+    });
+    if changed {
+        ctx.request_repaint();
     }
 }
 
@@ -202,6 +262,11 @@ pub fn sized(ctx: &egui::Context, uri: &str, bytes: usize) {
 /// decoded at a smaller size too ([`crate::bounded_image::scaled_uri`]), so a
 /// file replaced under the same name is read afresh everywhere.
 pub fn forget(ctx: &egui::Context, uri: &str) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<PictureSizes>(egui::Id::NULL)
+            .0
+            .remove(&egui::Id::unique(uri));
+    });
     let scaled: Vec<String> = {
         let registry = registry(ctx);
         let mut entries = registry.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -419,12 +484,12 @@ mod tests {
         let ctx = context();
         let photo = uri(9_000);
         include(&ctx, &photo, b"photo bytes");
-        sized(&ctx, &photo, BUDGET);
+        registry(&ctx).sized(&photo, BUDGET);
         frame(&ctx);
         let thumbnails = UNSIZED_RESIDENT * 3;
         for index in 0..thumbnails {
             include(&ctx, &uri(index), b"image bytes");
-            sized(&ctx, &uri(index), 64 * 64 * 4);
+            registry(&ctx).sized(&uri(index), 64 * 64 * 4);
         }
         frame(&ctx);
         sweep(&ctx);
@@ -519,11 +584,11 @@ mod tests {
         let small = crate::bounded_image::scaled_uri(path, egui::vec2(140.0, 80.0), 1.0);
         let carousel = crate::bounded_image::scaled_uri(path, egui::vec2(280.0, 156.8), 1.0);
         touch(&ctx, &small);
-        sized(&ctx, &small, 140 * 80 * 4);
+        registry(&ctx).sized(&small, 140 * 80 * 4);
         assert_eq!(resident_scaled(&ctx, &file), Some(small.clone()));
 
         touch(&ctx, &carousel);
-        sized(&ctx, &carousel, 280 * 157 * 4);
+        registry(&ctx).sized(&carousel, 280 * 157 * 4);
         assert_eq!(resident_scaled(&ctx, &file), Some(carousel));
     }
 

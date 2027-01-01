@@ -3,11 +3,14 @@
 //! The backend translates protocol types into these models, keeping protobufs
 //! out of views and giving the archive a stable shape.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+
+use crate::pdf_preview::PageGeometry;
 
 /// Chat JID string: `<phone>@s.whatsapp.net`, `<id>@g.us`, or `<id>@lid`.
 pub type ChatId = String;
@@ -101,7 +104,7 @@ impl std::ops::Deref for ReplyTarget {
 pub enum ChatKind {
     Direct,
     Group,
-    /// Read-only newsletter or broadcast list.
+    /// A WhatsApp channel or broadcast list.
     Broadcast,
 }
 
@@ -115,8 +118,8 @@ impl ChatKind {
     }
 }
 
-/// A local chat label: a name, a colour, and nothing that leaves this computer.
-/// Not a WhatsApp Business label; ZapFast neither reads nor syncs those.
+/// A chat label: either synced with a WhatsApp Custom List / Business Label
+/// (`synced == true`) or kept only on this computer (`synced == false`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Label {
     pub id: String,
@@ -124,6 +127,9 @@ pub struct Label {
     /// `#rrggbb`, lower case.
     pub color_hex: String,
     pub created_at: i64,
+    /// Whether this label syncs with WhatsApp Lists on the phone.
+    #[serde(default)]
+    pub synced: bool,
 }
 
 /// A subgroup linked to a WhatsApp Community.
@@ -155,6 +161,28 @@ impl CommunityInfo {
     pub fn announcements(&self) -> Option<&CommunitySubgroup> {
         self.subgroups.iter().find(|sg| sg.is_default_sub_group)
     }
+}
+
+/// One participant across a community's linked groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommunityMember {
+    pub id: ChatId,
+    pub is_admin: bool,
+    pub is_owner: bool,
+}
+
+/// Global archive search, independent of chat-list filters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchKind {
+    #[default]
+    All,
+    Photos,
+    Videos,
+    Links,
+    Gifs,
+    Audio,
+    Documents,
+    Polls,
 }
 
 /// Chat-list filter chosen from the chips under the search field.
@@ -332,11 +360,14 @@ pub struct Chat {
     /// Whether only admins may change the group's name and photo (WhatsApp's
     /// "Edit group settings"); `None` until the group's metadata has said.
     pub info_locked: Option<bool>,
-    /// Whether we are an admin of this group, as its metadata last said.
+    /// The group's archived admin flag, or the current viewer's channel publishing role.
     pub admin: bool,
-    /// Who may do what in the group, and who its admins are; `None` until
-    /// the group's metadata has said.
+    /// The group's permissions and member details; `None` until its metadata
+    /// has said.
     pub group_settings: Option<GroupSettings>,
+    /// Where the group sits in a WhatsApp community; `None` until the
+    /// group's metadata has said.
+    pub community: Option<Community>,
     /// Hidden while WhatsApp chat lock is enabled on the phone.
     pub locked: bool,
     /// Disappearing-message duration in seconds. `Some(0)` is the timer
@@ -360,7 +391,7 @@ pub struct Chat {
     pub is_default_sub_group: bool,
 }
 
-/// A group's permissions and admins, as its metadata says. Kept in the
+/// A group's permissions and member details, as its metadata says. Kept in the
 /// archive with the chat; a change made here lands once WhatsApp accepts it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -377,6 +408,106 @@ pub struct GroupSettings {
     pub admins: Vec<String>,
     /// The creator (WhatsApp's super admin), under canonical chat ids.
     pub super_admins: Vec<String>,
+    /// Tags members gave themselves in this group, under canonical chat ids.
+    /// `None` means the cached metadata predates member tags.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_tags: Option<BTreeMap<ChatId, String>>,
+    /// Whether WhatsApp enabled member tags in this group. Older snapshots
+    /// did not keep this flag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_tags_enabled: Option<bool>,
+    /// Sender identities from this group's metadata. An empty map is a snapshot;
+    /// an absent map was saved before these fields were kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_identities: Option<BTreeMap<ChatId, GroupMemberIdentity>>,
+    /// Privacy ids that can still appear on older messages from these members.
+    /// Keep the serialized name so older builds can still look up tags.
+    #[serde(
+        rename = "member_tag_aliases",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub member_aliases: BTreeMap<ChatId, ChatId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMemberIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// The metadata named a phone number for this member in this group.
+    pub phone_visible: bool,
+}
+
+impl GroupSettings {
+    /// Moves member details to a newly learned phone-number id. Knowing the
+    /// mapping does not change whether the group disclosed the phone number.
+    pub(crate) fn rekey_member(&mut self, lid: &str, phone: &str) -> bool {
+        let tag = move_member_detail(self.member_tags.as_mut(), lid, phone);
+        let identity = move_member_detail(self.member_identities.as_mut(), lid, phone);
+        if !tag && !identity {
+            // A phone-keyed snapshot predating the mapping may still
+            // have messages under the LID.
+            let has_phone_details = self
+                .member_tags
+                .as_ref()
+                .is_some_and(|tags| tags.contains_key(phone))
+                || self
+                    .member_identities
+                    .as_ref()
+                    .is_some_and(|members| members.contains_key(phone));
+            if !has_phone_details || self.member_id(lid) == phone {
+                return false;
+            }
+        }
+        self.member_aliases.remove(phone);
+        for target in self.member_aliases.values_mut() {
+            if target == lid {
+                *target = phone.to_owned();
+            }
+        }
+        self.member_aliases.insert(lid.to_owned(), phone.to_owned());
+        true
+    }
+
+    pub(crate) fn member_id<'a>(&'a self, id: &'a str) -> &'a str {
+        self.member_aliases.get(id).map_or(id, String::as_str)
+    }
+}
+
+fn move_member_detail<T>(entries: Option<&mut BTreeMap<ChatId, T>>, from: &str, to: &str) -> bool {
+    let Some(entries) = entries else { return false };
+    let Some(detail) = entries.remove(from) else {
+        return false;
+    };
+    entries.entry(to.to_owned()).or_insert(detail);
+    true
+}
+
+/// Where a group sits in a WhatsApp community, as its metadata says. Kept in
+/// the archive with the chat so the chat list can mark community groups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", content = "community", rename_all = "snake_case")]
+pub enum Community {
+    /// Not part of any community.
+    None,
+    /// The community itself (WhatsApp's parent group).
+    Parent,
+    /// The community's announcement group, which WhatsApp names after the
+    /// community; it holds the community's id.
+    Announcements(ChatId),
+    /// A group linked to the community whose id it holds.
+    Group(ChatId),
+}
+
+impl Community {
+    /// The id of the community this group belongs to, its own for the
+    /// community itself, or `None` outside any community.
+    pub fn id<'a>(&'a self, own: &'a str) -> Option<&'a str> {
+        match self {
+            Self::None => None,
+            Self::Parent => Some(own),
+            Self::Announcements(parent) | Self::Group(parent) => Some(parent),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -525,6 +656,7 @@ impl Chat {
             info_locked: None,
             admin: false,
             group_settings: None,
+            community: None,
             locked: false,
             ephemeral_expiration: None,
             labels: Vec::new(),
@@ -537,9 +669,15 @@ impl Chat {
         }
     }
 
-    /// Newsletter publishing permissions are not supported by this client.
+    /// Channel publishing requires a confirmed admin or owner role.
     pub fn can_send(&self) -> bool {
-        !self.read_only && !self.left && !self.is_parent_group && self.kind != ChatKind::Broadcast
+        !self.left
+            && !self.is_parent_group
+            && if self.kind == ChatKind::Broadcast {
+                self.is_channel() && self.admin
+            } else {
+                !self.read_only
+            }
     }
 
     /// Posting restrictions in an announcement group do not forbid reactions.
@@ -554,6 +692,70 @@ impl Chat {
 
     pub fn is_group(&self) -> bool {
         self.kind == ChatKind::Group
+    }
+
+    /// A member's tag in this group, including a known id on older messages.
+    pub fn member_tag(&self, member: &str) -> Option<&str> {
+        let settings = self.group_settings.as_ref()?;
+        let tags = settings.member_tags.as_ref()?;
+        tags.get(member)
+            .or_else(|| tags.get(settings.member_id(member)))
+            .map(String::as_str)
+    }
+
+    /// Our member row, when WhatsApp allows us to edit its tag.
+    pub fn editable_member_tag_owner(&self, ours: &[&str]) -> Option<&str> {
+        if !self.is_group()
+            || self.left
+            || self.group_settings.as_ref()?.member_tags_enabled != Some(true)
+        {
+            return None;
+        }
+        self.participants
+            .iter()
+            .map(String::as_str)
+            .find(|id| ours.contains(id))
+    }
+
+    /// Applies our own tag after WhatsApp confirmed it. An empty tag clears it.
+    pub(crate) fn update_own_member_tag(&mut self, ours: &[&str], tag: String) -> bool {
+        let Some(owner) = self.editable_member_tag_owner(ours).map(str::to_owned) else {
+            return false;
+        };
+        let Some(settings) = self.group_settings.as_mut() else {
+            return false;
+        };
+        let identity_owner = settings.member_id(&owner).to_owned();
+        let tags = settings.member_tags.get_or_insert_with(BTreeMap::new);
+        tags.retain(|id, _| !ours.contains(&id.as_str()));
+        let has_identity = settings
+            .member_identities
+            .as_ref()
+            .is_some_and(|members| members.contains_key(&identity_owner));
+        settings.member_aliases.retain(|id, target| {
+            if tag.is_empty() && has_identity {
+                return true;
+            }
+            if id == &owner {
+                return false;
+            }
+            if ours.contains(&id.as_str()) || ours.contains(&target.as_str()) {
+                if tag.is_empty() && !has_identity {
+                    return false;
+                }
+                target.clone_from(&owner);
+            }
+            true
+        });
+        if !tag.is_empty() {
+            for alias in ours.iter().copied().filter(|id| *id != owner) {
+                settings
+                    .member_aliases
+                    .insert(alias.to_owned(), owner.clone());
+            }
+            tags.insert(owner, tag);
+        }
+        true
     }
 
     /// Never held a message: history sync files such a conversation for
@@ -690,6 +892,11 @@ pub fn is_bot(id: &str) -> bool {
         .is_some_and(|(_, server)| server == "bot")
 }
 
+/// A direct chat still addressed by a privacy id.
+pub fn is_lid_chat(id: &str) -> bool {
+    id.ends_with("@lid") || id.ends_with("@hosted.lid")
+}
+
 /// Extracts digits from a `<phone>@s.whatsapp.net` id.
 pub fn phone_of(id: &str) -> Option<&str> {
     let (user, server) = id.split_once('@')?;
@@ -750,6 +957,60 @@ pub struct Message {
     pub thumbnail: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Attendance {
+    Going,
+    Maybe,
+    Declined,
+}
+
+impl Attendance {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Going => "Going",
+            Self::Maybe => "Maybe",
+            Self::Declined => "Not going",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatEvent {
+    pub name: String,
+    pub description: String,
+    pub location: String,
+    pub start: Option<i64>,
+    pub canceled: bool,
+    /// The address used to encrypt responses, before contact alias resolution.
+    pub creator: String,
+    pub responses: std::collections::BTreeMap<String, (i64, Attendance)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CalendarDraft {
+    pub name: String,
+    pub start: String,
+    pub location: String,
+    pub description: String,
+}
+
+impl CalendarDraft {
+    pub fn start_time(&self) -> Option<i64> {
+        let date = self
+            .start
+            .trim()
+            .replace(' ', "T")
+            .parse::<jiff::civil::DateTime>()
+            .ok()?;
+        Some(
+            date.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .ok()?
+                .timestamp()
+                .as_second(),
+        )
+    }
+}
+
 /// Raw WhatsApp mention token and its canonical id.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MentionRef {
@@ -763,6 +1024,51 @@ pub struct LinkPreview {
     pub url: String,
     pub title: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub video: bool,
+    /// Larger preview hosted by WhatsApp. Its download keys stay in the raw message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<Box<Media>>,
+    /// Content identity of the downloadable picture, without its encryption keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_sha256: Option<Vec<u8>>,
+}
+
+impl LinkPreview {
+    /// Cached paths and in-flight downloads must belong to the same picture.
+    pub fn same_picture(&self, other: &Self) -> bool {
+        self.url == other.url && self.image_sha256 == other.image_sha256
+    }
+
+    /// Prefer WhatsApp's video flag; known reel/video links also work when a
+    /// sender omitted it. An ordinary post or article never gets a play badge.
+    pub fn is_video(&self) -> bool {
+        if self.video {
+            return true;
+        }
+        let Ok(url) = reqwest::Url::parse(&self.url) else {
+            return false;
+        };
+        let host = url
+            .host_str()
+            .unwrap_or_default()
+            .trim_start_matches("www.");
+        let path = url.path();
+        match host {
+            "instagram.com" => path.starts_with("/reel/") || path.starts_with("/reels/"),
+            "facebook.com" | "m.facebook.com" => {
+                path.starts_with("/reel/")
+                    || path.starts_with("/reels/")
+                    || path.starts_with("/share/r/")
+                    || path == "/watch"
+                    || path.starts_with("/watch/")
+                    || path.contains("/videos/")
+            }
+            "fb.watch" | "youtu.be" => path.len() > 1,
+            "youtube.com" | "m.youtube.com" => path == "/watch" || path.starts_with("/shorts/"),
+            _ => false,
+        }
+    }
 }
 
 /// A link preview made here for an outgoing message, with its picture as JPEG.
@@ -773,6 +1079,43 @@ pub struct ComposedPreview {
 }
 
 impl Message {
+    /// The post that WhatsApp associated with this comment. The conversation
+    /// uses this link only once the chat is known to be an announcement group.
+    pub fn announcement_parent(&self) -> Option<&str> {
+        let reply = self.quoted.as_ref()?;
+        let parent = reply.announcement_parent.as_deref().or_else(|| {
+            (reply.announcement_reply && reply.chat.as_ref().is_none_or(|chat| *chat == self.chat))
+                .then_some(reply.id.as_str())
+        })?;
+        (!parent.is_empty() && parent != self.id).then_some(parent)
+    }
+
+    /// A quote belonging to the message body.
+    pub fn quote(&self) -> Option<&Quoted> {
+        self.quoted
+            .as_ref()
+            .filter(|quote| !quote.announcement_reply)
+    }
+
+    /// Moves a message that was filed under a privacy-id chat to the
+    /// phone-number chat the privacy id resolved to.
+    pub fn rename_chat(&mut self, from: &str, to: &str) {
+        if self.chat == from {
+            self.chat = to.to_owned();
+        }
+        if self.sender == from {
+            self.sender = to.to_owned();
+        }
+        if let Some(quoted) = &mut self.quoted {
+            if quoted.chat.as_deref() == Some(from) {
+                quoted.chat = Some(to.to_owned());
+            }
+            if quoted.sender == from {
+                quoted.sender = to.to_owned();
+            }
+        }
+    }
+
     /// Whether WhatsApp also holds this row under an id it can be named by. A
     /// send still pending or failed here may never have reached it, and a
     /// disappearing-timer notice is filed under an id it never issued. Neither
@@ -905,6 +1248,16 @@ impl ChatMedia {
     pub fn truncated(&self) -> bool {
         self.media_truncated || self.docs_truncated || self.links_truncated
     }
+
+    /// Moves a listing taken for a privacy-id chat to the chat it merged into.
+    pub fn rename_chat(&mut self, from: &str, to: &str) {
+        if self.chat == from {
+            self.chat = to.to_owned();
+        }
+        for message in self.media.iter_mut().chain(self.docs.iter_mut()) {
+            message.rename_chat(from, to);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -912,6 +1265,12 @@ pub struct Quoted {
     /// Source chat for a cross-chat quote, absent for ordinary replies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<ChatId>,
+    /// This record holds only an announcement parent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub announcement_reply: bool,
+    /// The announcement parent when the body also has a quote of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announcement_parent: Option<String>,
     pub id: String,
     pub sender: String,
     pub sender_name: Option<String>,
@@ -1047,6 +1406,7 @@ pub enum Content {
         display_name: String,
         vcard: String,
     },
+    Calendar(Box<ChatEvent>),
     Poll {
         question: String,
         options: Vec<String>,
@@ -1385,6 +1745,18 @@ pub const GROUP_NAME_LIMIT: usize = whatsapp_rust::wacore::iq::groups::GROUP_SUB
 /// The longest group description WhatsApp takes.
 pub const GROUP_DESCRIPTION_LIMIT: usize =
     whatsapp_rust::wacore::iq::groups::GROUP_DESCRIPTION_MAX_LENGTH;
+
+/// WhatsApp's documented member-tag length limit.
+pub const MEMBER_TAG_LIMIT: usize = 30;
+
+/// Empty is a deliberate removal. WhatsApp checks its remaining text rules.
+pub(crate) fn valid_member_tag(tag: &str) -> bool {
+    tag.chars().count() <= MEMBER_TAG_LIMIT
+        && !tag
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '☑' | '✅' | '✓' | '✔'))
+        && crate::markup::links(tag).is_empty()
+}
 
 /// WhatsApp's longest live location share, in seconds.
 pub const LIVE_LOCATION_LIMIT: i64 = 8 * 60 * 60;
@@ -1744,6 +2116,7 @@ impl Content {
                     .unwrap_or_else(|| "Disappearing messages changed".to_owned())
             }
             Self::Revoked => "This message was deleted".to_owned(),
+            Self::Calendar(event) => event.name.clone(),
             Self::Unsupported { what } => format!("Unsupported message ({what})"),
             Self::PhoneOnly {
                 live_location: true,
@@ -1805,6 +2178,10 @@ impl Content {
 
     pub fn media(&self) -> Option<&Media> {
         match self {
+            Self::Text {
+                preview: Some(preview),
+                ..
+            } => preview.image.as_deref(),
             Self::Image { media, .. }
             | Self::Video { media, .. }
             | Self::Audio { media, .. }
@@ -1911,8 +2288,51 @@ impl Content {
         }
     }
 
+    /// A changed link must not inherit the previous link's picture or transfer state.
+    pub fn can_reuse_media(&self, old: &Content) -> bool {
+        match (self, old) {
+            (
+                Self::Text {
+                    preview: Some(new), ..
+                },
+                Self::Text {
+                    preview: Some(old), ..
+                },
+            ) => new.same_picture(old),
+            (Self::Text { .. }, _) | (_, Self::Text { .. }) => false,
+            (Self::Interactive { .. }, _) | (_, Self::Interactive { .. }) => {
+                self.document_name() == old.document_name()
+            }
+            _ => true,
+        }
+    }
+
     /// The name of a document that arrives without one.
     pub const UNNAMED_DOCUMENT: &'static str = "Document";
+
+    /// Replaces the editable text or caption in place, keeping any attachment.
+    /// Returns `false` when this content cannot be edited.
+    pub fn set_edited_text(&mut self, edited: String) -> bool {
+        match self {
+            Self::Text { .. } => {
+                *self = Self::text(edited);
+                true
+            }
+            Self::Image { caption, .. }
+            | Self::Video {
+                caption,
+                note: false,
+                ..
+            }
+            | Self::Document { caption, .. }
+                if caption.as_deref().is_some_and(|text| !text.is_empty()) =>
+            {
+                *caption = Some(edited);
+                true
+            }
+            _ => false,
+        }
+    }
 
     /// Fills in what a caption edit leaves out from `old`, the message it
     /// edits. WhatsApp sends the new caption alone, without the attachment's
@@ -1970,36 +2390,14 @@ impl Content {
         }
     }
 
-    /// Replaces the editable text or caption in place, keeping any attachment.
-    /// Returns `false` when this content cannot be edited.
-    pub fn set_edited_text(&mut self, edited: String) -> bool {
-        match self {
-            Self::Text { .. } => {
-                *self = Self::text(edited);
-                true
-            }
-            Self::Image { caption, .. }
-            | Self::Video {
-                caption,
-                note: false,
-                ..
-            }
-            | Self::Document { caption, .. }
-                if caption.as_deref().is_some_and(|text| !text.is_empty()) =>
-            {
-                *caption = Some(edited);
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// Carries downloaded file paths over from `old` when rederiving content
-    /// from the raw protobuf: the main attachment, a motion photo's clip, an
-    /// audio sticker's sound and each carousel card's image.
+    /// from the raw protobuf: the main attachment, link picture, a motion
+    /// photo's clip, an audio sticker's sound and each carousel card's image.
     pub fn keep_local_paths(&mut self, old: &Content) {
         self.keep_sticker_audio(old);
-        if let (Some(new), Some(old)) = (self.media_mut(), old.media()) {
+        if self.can_reuse_media(old)
+            && let (Some(new), Some(old)) = (self.media_mut(), old.media())
+        {
             new.path = old.path.clone();
         }
         if let (
@@ -2077,7 +2475,8 @@ impl Content {
     /// clip, and each carousel card's image. A file this copy has stays.
     pub fn fill_local_paths(&mut self, other: &Content) {
         self.keep_sticker_audio(other);
-        if let (Some(new), Some(old)) = (self.media_mut(), other.media())
+        if self.can_reuse_media(other)
+            && let (Some(new), Some(old)) = (self.media_mut(), other.media())
             && new.path.is_none()
         {
             new.path = old.path.clone();
@@ -2151,6 +2550,10 @@ impl Content {
 
     pub fn media_mut(&mut self) -> Option<&mut Media> {
         match self {
+            Self::Text {
+                preview: Some(preview),
+                ..
+            } => preview.image.as_deref_mut(),
             Self::Image { media, .. }
             | Self::Video { media, .. }
             | Self::Audio { media, .. }
@@ -2472,7 +2875,13 @@ pub enum MediaState {
 /// one side wins: a cancel means the message is never sent, and a commitment
 /// means it is, so the strip never leaves ahead of a message that still goes.
 #[derive(Clone, Debug, Default)]
-pub struct UploadGate(std::sync::Arc<std::sync::atomic::AtomicU8>);
+pub struct UploadGate(std::sync::Arc<UploadState>);
+
+#[derive(Debug, Default)]
+struct UploadState {
+    state: std::sync::atomic::AtomicU8,
+    cancelled: tokio::sync::Notify,
+}
 
 impl UploadGate {
     const OPEN: u8 = 0;
@@ -2482,6 +2891,7 @@ impl UploadGate {
     fn settle(&self, outcome: u8) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         self.0
+            .state
             .compare_exchange(Self::OPEN, outcome, AcqRel, Acquire)
             .is_ok()
     }
@@ -2489,7 +2899,18 @@ impl UploadGate {
     /// Cancels the send, unless it was already committed. Returns whether it
     /// is cancelled.
     pub fn cancel(&self) -> bool {
-        self.settle(Self::CANCELLED) || self.is_cancelled()
+        if self.settle(Self::CANCELLED) {
+            self.0.cancelled.notify_waiters();
+            return true;
+        }
+        self.is_cancelled()
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        let notified = self.0.cancelled.notified();
+        if !self.is_cancelled() {
+            notified.await;
+        }
     }
 
     /// Commits to the send, unless it was already cancelled. Returns whether
@@ -2499,7 +2920,7 @@ impl UploadGate {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire) == Self::CANCELLED
+        self.0.state.load(std::sync::atomic::Ordering::Acquire) == Self::CANCELLED
     }
 }
 
@@ -2580,6 +3001,35 @@ pub enum Page {
     Communities,
     Settings,
     Wallpaper,
+}
+
+/// Whether a file picked for a status post is a video: WhatsApp plays MP4.
+pub fn is_status_video(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"))
+}
+
+/// Who sees our status updates: the phone's status privacy, as WhatsApp
+/// syncs it, in the three choices the Updates page offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusAudienceMode {
+    /// Every saved contact.
+    Contacts,
+    /// Every saved contact except `people`.
+    Except,
+    /// Only `people`.
+    Only,
+}
+
+/// The status audience as the phone keeps it. `mode` is `None` for a list
+/// made on the phone (close friends, a custom list) that the Updates page
+/// can replace but not edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusAudience {
+    pub mode: Option<StatusAudienceMode>,
+    /// The people the mode names, by chat id.
+    pub people: Vec<ChatId>,
 }
 
 /// One status update in the account's status feed. Statuses live for 24
@@ -2890,27 +3340,151 @@ pub enum PictureSource {
     Pasted(Arc<Vec<u8>>),
 }
 
-/// What reading a staged file for the editor finds.
+/// Markup coordinates refer to the turned, uncropped image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureShape {
+    Rectangle,
+    Ellipse,
+    Arrow,
+    Line,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureStamp {
+    Smile,
+    Heart,
+    Star,
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub struct InspectedPicture {
-    pub width: u32,
-    pub height: u32,
-    pub file: PictureFile,
+pub enum PictureMark {
+    Stroke {
+        points: Vec<(f32, f32)>,
+        color: [u8; 3],
+        radius: f32,
+    },
+    Redact(PictureCrop),
+    Mosaic(PictureCrop),
+    Shape {
+        kind: PictureShape,
+        from: (f32, f32),
+        to: (f32, f32),
+        color: [u8; 3],
+        width: f32,
+        /// Arrowhead length in source pixels, chosen at the editor's display scale.
+        head: f32,
+        filled: bool,
+    },
+    Text {
+        at: (f32, f32),
+        /// Unclamped anchor across turns, so a turn and its inverse restore the mark.
+        logical_at: Option<(f32, f32)>,
+        text: String,
+        color: [u8; 3],
+        background: bool,
+        size: f32,
+    },
+    Stamp {
+        at: (f32, f32),
+        kind: PictureStamp,
+        color: [u8; 3],
+        size: f32,
+    },
+    Emoji {
+        at: (f32, f32),
+        emoji: String,
+        size: f32,
+    },
 }
 
-/// A staged file's bytes as the editor opened on them. The preview, the block
-/// colours and the written edit all come from these, so another picture saved
-/// under the same name meanwhile is never drawn on in its place.
-#[derive(Clone, Debug)]
-pub struct PictureFile {
-    pub hash: String,
-    pub bytes: egui::load::Bytes,
-}
-
-impl PartialEq for PictureFile {
-    fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash
+impl PictureMark {
+    fn turned(&mut self, clockwise: bool, width: u32, height: u32) {
+        match self {
+            Self::Stroke { points, .. } => {
+                for (x, y) in points {
+                    (*x, *y) = if clockwise {
+                        (height as f32 - *y, *x)
+                    } else {
+                        (*y, width as f32 - *x)
+                    };
+                }
+            }
+            Self::Redact(rect) | Self::Mosaic(rect) => {
+                *rect = if clockwise {
+                    rect.turned_clockwise(height)
+                } else {
+                    rect.turned_counter_clockwise(width)
+                };
+            }
+            Self::Shape { from, to, .. } => {
+                for (x, y) in [from, to] {
+                    (*x, *y) = if clockwise {
+                        (height as f32 - *y, *x)
+                    } else {
+                        (*y, width as f32 - *x)
+                    };
+                }
+            }
+            Self::Text {
+                at,
+                logical_at,
+                text,
+                size,
+                ..
+            } => {
+                let bounds = (
+                    text.chars().count().max(1) as f32 * *size * 0.6,
+                    *size * 1.3,
+                );
+                let turned = turned_mark_anchor_unbounded(
+                    logical_at.unwrap_or(*at),
+                    bounds,
+                    clockwise,
+                    width,
+                    height,
+                );
+                *logical_at = Some(turned);
+                *at = clamp_mark_anchor(turned, bounds, (height, width));
+            }
+            Self::Stamp { at, size, .. } | Self::Emoji { at, size, .. } => {
+                *at = turned_mark_anchor(*at, (*size, *size), clockwise, width, height);
+            }
+        }
     }
+}
+
+fn turned_mark_anchor(
+    at: (f32, f32),
+    bounds: (f32, f32),
+    clockwise: bool,
+    width: u32,
+    height: u32,
+) -> (f32, f32) {
+    let turned = turned_mark_anchor_unbounded(at, bounds, clockwise, width, height);
+    clamp_mark_anchor(turned, bounds, (height, width))
+}
+
+fn turned_mark_anchor_unbounded(
+    at: (f32, f32),
+    bounds: (f32, f32),
+    clockwise: bool,
+    width: u32,
+    height: u32,
+) -> (f32, f32) {
+    let center = (at.0 + bounds.0 / 2.0, at.1 + bounds.1 / 2.0);
+    let (x, y) = if clockwise {
+        (height as f32 - center.1, center.0)
+    } else {
+        (center.1, width as f32 - center.0)
+    };
+    (x - bounds.0 / 2.0, y - bounds.1 / 2.0)
+}
+
+fn clamp_mark_anchor(at: (f32, f32), bounds: (f32, f32), size: (u32, u32)) -> (f32, f32) {
+    (
+        at.0.clamp(0.0, (size.0 as f32 - bounds.0).max(0.0)),
+        at.1.clamp(0.0, (size.1 as f32 - bounds.1).max(0.0)),
+    )
 }
 
 /// A staged picture on its way to being cropped and sent.
@@ -2920,22 +3494,14 @@ pub struct PictureEdit {
     /// removing another attachment cannot point it at a different picture.
     pub target: crate::app::AttachmentId,
     pub source: PictureSource,
-    /// The source file as the editor opened on it. A pasted picture has none.
-    pub file: Option<PictureFile>,
     /// The source picture's own size, before any turn.
     pub width: u32,
     pub height: u32,
     pub crop: PictureCrop,
     /// Quarter turns clockwise already applied to the source.
     pub turns: u8,
-    /// What has been drawn on the picture, oldest first.
-    pub marks: Vec<Mark>,
-    /// Marks taken back by Undo, the latest last, for Redo to put back.
-    pub undone: Vec<Mark>,
-    /// The mark the pointer is drawing now, until it lets go.
-    pub drawing: Option<Mark>,
-    /// The colours a pixelated region is painted in.
-    pub blocks: BlockColours,
+    pub marks: Vec<PictureMark>,
+    pub hd: bool,
 }
 
 impl PictureEdit {
@@ -2949,123 +3515,13 @@ impl PictureEdit {
         Self {
             target,
             source,
-            file: None,
             width: width.max(1),
             height: height.max(1),
             crop: PictureCrop::full(width, height),
             turns: 0,
             marks: Vec::new(),
-            undone: Vec::new(),
-            drawing: None,
-            blocks: BlockColours::Unread,
+            hd: true,
         }
-    }
-
-    /// The editor on a staged file, as it was just read.
-    pub fn of_file(
-        target: crate::app::AttachmentId,
-        path: PathBuf,
-        read: InspectedPicture,
-    ) -> Self {
-        Self {
-            file: Some(read.file),
-            ..Self::new(target, PictureSource::File(path), read.width, read.height)
-        }
-    }
-
-    /// The editor reopened on a picture edited before, with its crop, turn
-    /// and marks as they were left.
-    pub fn reopened(target: crate::app::AttachmentId, origin: PictureOrigin) -> Self {
-        Self {
-            crop: origin.crop,
-            turns: origin.turns,
-            marks: origin.marks,
-            file: origin.file,
-            ..Self::new(target, origin.source, origin.width, origin.height)
-        }
-    }
-
-    /// What applying the edit writes, and what reopening it starts from.
-    pub fn origin(&self) -> PictureOrigin {
-        PictureOrigin {
-            source: self.source.clone(),
-            file: self.file.clone(),
-            width: self.width,
-            height: self.height,
-            crop: self.crop,
-            turns: self.turns,
-            marks: self.marks.clone(),
-        }
-    }
-
-    /// Starts a mark at `at`, in the source's own pixels. The crop tool
-    /// draws nothing. Pixelating asks again for block colours that could not
-    /// be read.
-    pub fn begin_mark(&mut self, brush: Brush, at: Point) {
-        if brush.tool == PictureTool::Pixelate && self.blocks == BlockColours::Failed {
-            self.blocks = BlockColours::Unread;
-        }
-        self.drawing = Mark::start(brush, self.inside(at), self.width, self.height);
-    }
-
-    /// Carries the mark being drawn to `at`. A pen only takes a point once
-    /// it is at least `step` pixels from the last one.
-    pub fn extend_mark(&mut self, at: Point, step: f32) {
-        let at = self.inside(at);
-        if let Some(mark) = &mut self.drawing {
-            mark.extend(at, step);
-        }
-    }
-
-    /// Keeps the mark being drawn, unless it came to nothing. A new mark
-    /// leaves nothing for Redo.
-    pub fn finish_mark(&mut self) {
-        if let Some(mark) = self.drawing.take()
-            && mark.visible(self.width, self.height)
-        {
-            self.marks.push(mark);
-            self.undone.clear();
-        }
-    }
-
-    /// Picks another tool for the brush. The mark being drawn is kept as it
-    /// stands, since only the tool that began it sees the pointer let go.
-    pub fn pick_tool(&mut self, brush: &mut Brush, tool: PictureTool) {
-        if brush.tool != tool {
-            self.finish_mark();
-            brush.tool = tool;
-        }
-    }
-
-    pub fn undo(&mut self) {
-        if let Some(mark) = self.marks.pop() {
-            self.undone.push(mark);
-        }
-    }
-
-    pub fn redo(&mut self) {
-        if let Some(mark) = self.undone.pop() {
-            self.marks.push(mark);
-        }
-    }
-
-    /// Whether the block colours are still to be asked for: only pixelating
-    /// needs them, and reading them decodes the whole picture.
-    pub fn wants_blocks(&self, tool: PictureTool) -> bool {
-        self.blocks == BlockColours::Unread
-            && (tool == PictureTool::Pixelate
-                || self
-                    .marks
-                    .iter()
-                    .any(|mark| matches!(mark, Mark::Pixelate { .. })))
-    }
-
-    /// A point held inside the source picture.
-    fn inside(&self, [x, y]: Point) -> Point {
-        [
-            x.clamp(0.0, self.width as f32),
-            y.clamp(0.0, self.height as f32),
-        ]
     }
 
     /// The source turned to the side the crop is measured in.
@@ -3078,8 +3534,11 @@ impl PictureEdit {
     }
 
     /// Turns the picture, carrying the selection round with it.
-    pub fn turned(self, clockwise: bool) -> Self {
+    pub fn turned(mut self, clockwise: bool) -> Self {
         let (width, height) = self.displayed_size();
+        for mark in &mut self.marks {
+            mark.turned(clockwise, width, height);
+        }
         let crop = if clockwise {
             self.crop.turned_clockwise(height)
         } else {
@@ -3104,10 +3563,177 @@ impl PictureEdit {
             crop: PictureCrop::full(self.width, self.height),
             turns: 0,
             marks: Vec::new(),
-            undone: Vec::new(),
-            drawing: None,
+            hd: true,
             ..self
         }
+    }
+}
+
+#[cfg(test)]
+mod picture_mark_tests {
+    use super::*;
+
+    #[test]
+    fn turning_and_resetting_carry_and_clear_marks() {
+        let mut edit = PictureEdit::new(
+            1,
+            PictureSource::Pasted(Arc::new(vec![255; 8 * 6 * 4])),
+            8,
+            6,
+        );
+        edit.marks.push(PictureMark::Stroke {
+            points: vec![(0.0, 0.0), (7.0, 5.0)],
+            color: [255, 0, 0],
+            radius: 2.0,
+        });
+        edit.marks.push(PictureMark::Redact(PictureCrop {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 2,
+        }));
+        let turned = edit.turned(true);
+        assert_eq!(turned.displayed_size(), (6, 8));
+        assert_eq!(
+            turned.marks[0],
+            PictureMark::Stroke {
+                points: vec![(6.0, 0.0), (1.0, 7.0)],
+                color: [255, 0, 0],
+                radius: 2.0,
+            }
+        );
+        assert_eq!(
+            turned.marks[1],
+            PictureMark::Redact(PictureCrop {
+                x: 2,
+                y: 1,
+                width: 2,
+                height: 3,
+            })
+        );
+        let reset = turned.reset();
+        assert_eq!(reset.turns, 0);
+        assert!(reset.marks.is_empty());
+        assert_eq!(reset.crop, PictureCrop::full(8, 6));
+    }
+
+    #[test]
+    fn turning_keeps_square_and_text_marks_inside_the_picture() {
+        let mut edit = PictureEdit::new(
+            1,
+            PictureSource::Pasted(Arc::new(vec![255; 100 * 100 * 4])),
+            100,
+            100,
+        );
+        edit.marks.push(PictureMark::Emoji {
+            at: (10.0, 0.0),
+            emoji: "🙂".into(),
+            size: 20.0,
+        });
+        edit.marks.push(PictureMark::Text {
+            at: (10.0, 0.0),
+            logical_at: None,
+            text: "Hi".into(),
+            color: [255, 255, 255],
+            background: false,
+            size: 20.0,
+        });
+        let turned = edit.turned(true);
+        assert!(matches!(
+            turned.marks[0],
+            PictureMark::Emoji {
+                at: (80.0, 10.0),
+                ..
+            }
+        ));
+        assert!(matches!(
+            turned.marks[1],
+            PictureMark::Text {
+                at: (75.0, 9.0),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn turning_a_clamped_label_back_restores_its_logical_position() {
+        let mut edit = PictureEdit::new(
+            1,
+            PictureSource::Pasted(Arc::new(vec![255; 100 * 100 * 4])),
+            100,
+            100,
+        );
+        edit.marks.push(PictureMark::Text {
+            at: (0.0, 0.0),
+            logical_at: None,
+            text: "Hello".into(),
+            color: [255, 255, 255],
+            background: false,
+            size: 20.0,
+        });
+        let turned = edit.turned(true);
+        let PictureMark::Text { at, .. } = &turned.marks[0] else {
+            unreachable!()
+        };
+        assert!((at.0 - 40.0).abs() < 0.001 && (at.1 - 17.0).abs() < 0.001);
+        let restored = turned.turned(false);
+        let PictureMark::Text { at, .. } = &restored.marks[0] else {
+            unreachable!()
+        };
+        assert!(at.0.abs() < 0.001 && at.1.abs() < 0.001);
+    }
+
+    #[test]
+    fn turning_keeps_a_label_and_emoji_inside_a_rotated_crop() {
+        let mut edit = PictureEdit::new(
+            1,
+            PictureSource::Pasted(Arc::new(vec![255; 100 * 100 * 4])),
+            100,
+            100,
+        );
+        edit.crop = PictureCrop {
+            x: 20,
+            y: 20,
+            width: 40,
+            height: 40,
+        };
+        edit.marks.push(PictureMark::Text {
+            at: (25.0, 20.0),
+            logical_at: None,
+            text: "Hi".into(),
+            color: [255, 255, 255],
+            background: false,
+            size: 20.0,
+        });
+        edit.marks.push(PictureMark::Emoji {
+            at: (25.0, 20.0),
+            emoji: "🙂".into(),
+            size: 20.0,
+        });
+        let turned = edit.turned(true);
+        assert_eq!(
+            turned.crop,
+            PictureCrop {
+                x: 40,
+                y: 20,
+                width: 40,
+                height: 40
+            }
+        );
+        assert!(matches!(
+            turned.marks[0],
+            PictureMark::Text {
+                at: (55.0, 24.0),
+                ..
+            }
+        ));
+        assert!(matches!(
+            turned.marks[1],
+            PictureMark::Emoji {
+                at: (60.0, 25.0),
+                ..
+            }
+        ));
     }
 }
 
@@ -3117,384 +3743,12 @@ impl PictureEdit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PictureOrigin {
     pub source: PictureSource,
-    pub file: Option<PictureFile>,
     pub width: u32,
     pub height: u32,
     pub crop: PictureCrop,
     pub turns: u8,
-    /// Kept apart from the pixels, so reopening the picture can still take
-    /// them back.
-    pub marks: Vec<Mark>,
-}
-
-/// A point on a picture being edited, in the source's own pixels before any
-/// turn, so turning or cropping afterwards leaves a mark where it was drawn.
-pub type Point = [f32; 2];
-
-/// What a drag on the picture does in the editor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PictureTool {
-    Crop,
-    Pen,
-    Highlighter,
-    Arrow,
-    Rectangle,
-    Pixelate,
-}
-
-impl PictureTool {
-    /// Every tool, in the order the editor offers them.
-    pub const ALL: [Self; 6] = [
-        Self::Crop,
-        Self::Pen,
-        Self::Highlighter,
-        Self::Arrow,
-        Self::Rectangle,
-        Self::Pixelate,
-    ];
-
-    /// Whether the tool draws in an ink and a thickness.
-    pub fn inked(self) -> bool {
-        !matches!(self, Self::Crop | Self::Pixelate)
-    }
-}
-
-/// The editor's fixed choice of colours.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ink {
-    Red,
-    Yellow,
-    Green,
-    Blue,
-    Purple,
-    White,
-    Black,
-}
-
-impl Ink {
-    pub const ALL: [Self; 7] = [
-        Self::Red,
-        Self::Yellow,
-        Self::Green,
-        Self::Blue,
-        Self::Purple,
-        Self::White,
-        Self::Black,
-    ];
-
-    pub fn rgb(self) -> [u8; 3] {
-        match self {
-            Self::Red => [235, 64, 52],
-            Self::Yellow => [250, 204, 21],
-            Self::Green => [34, 197, 94],
-            Self::Blue => [59, 130, 246],
-            Self::Purple => [168, 85, 247],
-            Self::White => [255, 255, 255],
-            Self::Black => [17, 17, 17],
-        }
-    }
-}
-
-/// A line's weight, measured against the picture's longer side so a mark
-/// looks the same on a small screenshot as on a large photo.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Thickness {
-    Thin,
-    Medium,
-    Thick,
-}
-
-impl Thickness {
-    /// The line's width in the pixels of a picture this big.
-    pub fn pixels(self, width: u32, height: u32) -> f32 {
-        let share = match self {
-            Self::Thin => 0.004,
-            Self::Medium => 0.008,
-            Self::Thick => 0.016,
-        };
-        (width.max(height) as f32 * share).max(2.0)
-    }
-}
-
-/// How many times wider a highlighter is than a pen of the same thickness.
-pub const HIGHLIGHTER_SPREAD: f32 = 3.0;
-/// The highlighter's opacity, so what is under it still reads.
-pub const HIGHLIGHTER_ALPHA: u8 = 102;
-
-/// The editor's drawing choices. The app keeps them for the session, never
-/// in settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Brush {
-    pub tool: PictureTool,
-    pub ink: Ink,
-    pub thickness: Thickness,
-}
-
-impl Default for Brush {
-    fn default() -> Self {
-        Self {
-            tool: PictureTool::Pen,
-            ink: Ink::Red,
-            thickness: Thickness::Medium,
-        }
-    }
-}
-
-/// Something drawn on a picture, in the source's own pixels before any turn.
-/// Widths are in the same pixels.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Mark {
-    Pen {
-        points: Vec<Point>,
-        ink: Ink,
-        width: f32,
-    },
-    Highlighter {
-        points: Vec<Point>,
-        ink: Ink,
-        width: f32,
-    },
-    Arrow {
-        from: Point,
-        to: Point,
-        ink: Ink,
-        width: f32,
-    },
-    Rectangle {
-        from: Point,
-        to: Point,
-        ink: Ink,
-        width: f32,
-    },
-    /// Every block of `pixel_block`'s side the region touches is painted
-    /// over with its average colour.
-    Pixelate { from: Point, to: Point },
-}
-
-impl Mark {
-    /// The corners of a region of a picture this big that holds all of the
-    /// mark, its width included.
-    pub fn bounds(&self, width: u32, height: u32) -> [Point; 2] {
-        let around = |points: &[Point], room: f32| {
-            points.iter().fold(
-                [[f32::INFINITY; 2], [f32::NEG_INFINITY; 2]],
-                |[low, high], [x, y]| {
-                    [
-                        [low[0].min(x - room), low[1].min(y - room)],
-                        [high[0].max(x + room), high[1].max(y + room)],
-                    ]
-                },
-            )
-        };
-        match self {
-            Self::Pen { points, width, .. } | Self::Highlighter { points, width, .. } => {
-                around(points, *width)
-            }
-            Self::Arrow {
-                from, to, width, ..
-            } => {
-                let [one, other] = arrow_barbs(*from, *to, *width);
-                around(&[*from, *to, one, other], *width)
-            }
-            Self::Rectangle {
-                from, to, width, ..
-            } => around(&[*from, *to], *width),
-            Self::Pixelate { from, to } => around(&[*from, *to], pixel_block(width, height) as f32),
-        }
-    }
-
-    /// The mark a drag starting at `at` begins, on a picture this big.
-    fn start(brush: Brush, at: Point, width: u32, height: u32) -> Option<Self> {
-        let ink = brush.ink;
-        let line = brush.thickness.pixels(width, height);
-        Some(match brush.tool {
-            PictureTool::Crop => return None,
-            PictureTool::Pen => Self::Pen {
-                points: vec![at],
-                ink,
-                width: line,
-            },
-            PictureTool::Highlighter => Self::Highlighter {
-                points: vec![at],
-                ink,
-                width: line * HIGHLIGHTER_SPREAD,
-            },
-            PictureTool::Arrow => Self::Arrow {
-                from: at,
-                to: at,
-                ink,
-                width: line,
-            },
-            PictureTool::Rectangle => Self::Rectangle {
-                from: at,
-                to: at,
-                ink,
-                width: line,
-            },
-            PictureTool::Pixelate => Self::Pixelate { from: at, to: at },
-        })
-    }
-
-    fn extend(&mut self, at: Point, step: f32) {
-        match self {
-            Self::Pen { points, .. } | Self::Highlighter { points, .. } => {
-                let far = points
-                    .last()
-                    .is_none_or(|last| (last[0] - at[0]).hypot(last[1] - at[1]) >= step);
-                if far {
-                    points.push(at);
-                }
-            }
-            Self::Arrow { to, .. } | Self::Rectangle { to, .. } | Self::Pixelate { to, .. } => {
-                *to = at;
-            }
-        }
-    }
-
-    /// Whether the mark leaves anything to see on a picture this big: a
-    /// click with the pen leaves a dot, but a shape needs some size, and a
-    /// pixelated region at least one block.
-    fn visible(&self, width: u32, height: u32) -> bool {
-        let sized = |from: &Point, to: &Point| (from[0] - to[0]).hypot(from[1] - to[1]) >= 1.0;
-        match self {
-            Self::Pen { .. } | Self::Highlighter { .. } => true,
-            Self::Arrow { from, to, .. } | Self::Rectangle { from, to, .. } => sized(from, to),
-            Self::Pixelate { from, to } => {
-                sized(from, to) && !pixel_cells(*from, *to, width, height).is_empty()
-            }
-        }
-    }
-
-    /// The colour it is drawn in, straight RGBA, when it has one.
-    pub fn rgba(&self) -> Option<[u8; 4]> {
-        let ([r, g, b], alpha) = match self {
-            Self::Pen { ink, .. } | Self::Arrow { ink, .. } | Self::Rectangle { ink, .. } => {
-                (ink.rgb(), u8::MAX)
-            }
-            Self::Highlighter { ink, .. } => (ink.rgb(), HIGHLIGHTER_ALPHA),
-            Self::Pixelate { .. } => return None,
-        };
-        Some([r, g, b, alpha])
-    }
-}
-
-/// The ends of an arrow's two barbs, which both start at its point.
-pub fn arrow_barbs(from: Point, to: Point, width: f32) -> [Point; 2] {
-    let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
-    let length = dx.hypot(dy).max(f32::EPSILON);
-    let head = (width * 4.0).min(length * 0.6);
-    let (ux, uy) = (dx / length, dy / length);
-    let (sin, cos) = std::f32::consts::FRAC_PI_6.sin_cos();
-    [-1.0f32, 1.0].map(|side| {
-        let (rx, ry) = (ux * cos - side * uy * sin, side * ux * sin + uy * cos);
-        [to[0] - rx * head, to[1] - ry * head]
-    })
-}
-
-/// How far the editor is with the colours of its pixelated regions, which are
-/// read from the picture off the interface thread.
-#[derive(Clone, Debug, PartialEq)]
-pub enum BlockColours {
-    Unread,
-    Reading,
-    Read(std::sync::Arc<PictureBlocks>),
-    Failed,
-}
-
-impl BlockColours {
-    pub fn read(&self) -> Option<&PictureBlocks> {
-        match self {
-            Self::Read(blocks) => Some(blocks),
-            Self::Unread | Self::Reading | Self::Failed => None,
-        }
-    }
-}
-
-/// Every pixelation block's average colour, on the grid `pixel_cells` lays
-/// out. The written picture and the editor's preview both paint from it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PictureBlocks {
-    block: u32,
-    columns: u32,
-    colours: Vec<[u8; 4]>,
-}
-
-impl PictureBlocks {
-    /// The blocks of a picture this big, each painted by `average` from the
-    /// `[left, top, right, bottom]` region it covers.
-    pub fn new(width: u32, height: u32, average: impl Fn([u32; 4]) -> [u8; 4]) -> Self {
-        let block = pixel_block(width, height);
-        let columns = width.div_ceil(block);
-        let colours = (0..height.div_ceil(block))
-            .flat_map(|row| {
-                (0..columns).map(move |column| {
-                    let (x, y) = (column * block, row * block);
-                    [x, y, (x + block).min(width), (y + block).min(height)]
-                })
-            })
-            .map(average)
-            .collect();
-        Self {
-            block,
-            columns,
-            colours,
-        }
-    }
-
-    /// The straight RGBA colour of a cell `pixel_cells` gave.
-    pub fn colour(&self, [left, top, ..]: [u32; 4]) -> Option<[u8; 4]> {
-        let at = (top / self.block) * self.columns + left / self.block;
-        self.colours.get(at as usize).copied()
-    }
-}
-
-/// The side of a pixelated block in a picture this big, in its pixels.
-pub fn pixel_block(width: u32, height: u32) -> u32 {
-    (width.max(height) / 60).max(8)
-}
-
-/// The blocks a pixelated region covers, as `[left, top, right, bottom]` in
-/// the source's pixels: the region grown out to whole blocks of a grid that
-/// starts at the picture's corner, and kept inside the picture.
-pub fn pixel_cells(from: Point, to: Point, width: u32, height: u32) -> Vec<[u32; 4]> {
-    let block = pixel_block(width, height);
-    let span = |a: f32, b: f32, limit: u32| {
-        let low = (a.min(b).max(0.0) as u32 / block) * block;
-        let high = (a.max(b).max(0.0).ceil() as u32).min(limit);
-        (low, high)
-    };
-    let (left, right) = span(from[0], to[0], width);
-    let (top, bottom) = span(from[1], to[1], height);
-    let mut cells = Vec::new();
-    for y in (top..bottom).step_by(block as usize) {
-        for x in (left..right).step_by(block as usize) {
-            cells.push([x, y, (x + block).min(width), (y + block).min(height)]);
-        }
-    }
-    cells
-}
-
-/// Where a point of the source is once the picture is turned `turns`
-/// quarters clockwise. `width` and `height` are the source's own.
-pub fn turned_point([x, y]: Point, turns: u8, width: u32, height: u32) -> Point {
-    let (w, h) = (width as f32, height as f32);
-    match turns % 4 {
-        1 => [h - y, x],
-        2 => [w - x, h - y],
-        3 => [y, w - x],
-        _ => [x, y],
-    }
-}
-
-/// The source's point that a point of the turned picture shows.
-pub fn unturned_point([x, y]: Point, turns: u8, width: u32, height: u32) -> Point {
-    let (w, h) = (width as f32, height as f32);
-    match turns % 4 {
-        1 => [y, h - x],
-        2 => [w - x, h - y],
-        3 => [w - y, x],
-        _ => [x, y],
-    }
+    pub marks: Vec<PictureMark>,
+    pub hd: bool,
 }
 
 /// A picture on its way to becoming a sticker.
@@ -3619,6 +3873,11 @@ pub enum Dialog {
     ConfirmRemoveAccount(AccountId),
     /// Confirms emptying one account's media cache.
     ConfirmClearMediaCache(AccountId),
+    ConfirmRemoveCallLogEntry {
+        account: AccountId,
+        chat: ChatId,
+        message: String,
+    },
     ConfirmClearCallLog(AccountId),
     /// Phone number used for pairing-code linking.
     PairWithPhone,
@@ -3674,6 +3933,7 @@ pub enum Dialog {
         messages: Vec<String>,
     },
     CreatePoll(ChatId),
+    CreateEvent(ChatId),
     /// Picks the spot to send, from coordinates or a map link.
     SendLocation(ChatId),
     /// Picks a contact to send to the chat as a contact card.
@@ -3681,6 +3941,11 @@ pub enum Dialog {
     PollResults {
         chat: ChatId,
         message: String,
+    },
+    AnnouncementReplies {
+        chat: ChatId,
+        message: String,
+        target_reply: Option<String>,
     },
     InteractiveList {
         chat: ChatId,
@@ -3716,6 +3981,11 @@ pub enum Dialog {
         video: bool,
         proxy: crate::proxy::CallProxyKey,
     },
+    /// Edits the tag on our own member row.
+    EditMemberTag {
+        chat: ChatId,
+        draft: String,
+    },
     /// Asks before joining a call link, whose text or button may say
     /// something else, since joining turns on the microphone (and the
     /// camera for a video link).
@@ -3724,6 +3994,76 @@ pub enum Dialog {
         video: bool,
         proxy: Option<crate::proxy::CallProxyKey>,
     },
+    /// Creates a new WhatsApp Community.
+    CreateCommunity,
+    /// Links one or more existing groups to a WhatsApp Community.
+    LinkCommunityGroups(ChatId),
+    /// Creates a new group inside a WhatsApp Community.
+    CreateCommunitySubgroup(ChatId),
+    /// Confirms unlinking a group from its WhatsApp Community.
+    ConfirmUnlinkCommunitySubgroup {
+        community: ChatId,
+        subgroup: ChatId,
+    },
+    /// Confirms deactivating a WhatsApp Community.
+    ConfirmDeactivateCommunity(ChatId),
+    /// Edits a WhatsApp Community's name and description.
+    EditCommunityInfo(ChatId),
+    /// Adds contacts as members of a WhatsApp Community.
+    AddCommunityMembers(ChatId),
+    /// Confirms removing a member from a WhatsApp Community and all its linked groups.
+    ConfirmRemoveCommunityMember {
+        community: ChatId,
+        member: ChatId,
+    },
+    /// Lists all members across a WhatsApp Community's linked groups.
+    CommunityMembers(ChatId),
+}
+
+/// Admin mutation on a WhatsApp Community member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommunityMemberChange {
+    Promote,
+    Demote,
+    Remove,
+}
+
+impl Dialog {
+    /// Moves a dialog that concerns a chat to the phone-number chat a
+    /// privacy id resolved to, so it does not act on a chat that is gone.
+    pub fn rename_chat(&mut self, from: &str, to: &str) {
+        fn move_chat(chat: &mut ChatId, from: &str, to: &str) {
+            if chat == from {
+                *chat = to.to_owned();
+            }
+        }
+        match self {
+            Self::ConfirmLockChat(chat)
+            | Self::SendContact(chat)
+            | Self::ConfirmRemoveContact(chat)
+            | Self::ConfirmDeleteChat(chat)
+            | Self::ConfirmClearChat(chat)
+            | Self::ConfirmLeaveGroup(chat)
+            | Self::CreatePoll(chat)
+            | Self::SendLocation(chat)
+            | Self::AddGroupMembers(chat)
+            | Self::ConfirmResetInviteLink(chat) => move_chat(chat, from, to),
+            Self::ConfirmBlock { chat, .. }
+            | Self::ExportChat { chat, .. }
+            | Self::ConfirmDeleteMessage { chat, .. }
+            | Self::ConfirmDeleteSelection { chat, .. }
+            | Self::Forward { chat, .. }
+            | Self::PollResults { chat, .. }
+            | Self::InteractiveList { chat, .. }
+            | Self::ConfirmCallWithoutProxy { chat, .. }
+            | Self::MessageInfo { chat, .. } => move_chat(chat, from, to),
+            Self::ConfirmRemoveMember { chat, member } => {
+                move_chat(chat, from, to);
+                move_chat(member, from, to);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// One recipient's receipts for one of our group messages.
@@ -3858,6 +4198,44 @@ pub enum Scroll {
     Bottom,
 }
 
+/// Protocol album parent carried by pictures and ordinary videos.
+pub fn album_id(message: &Message) -> Option<&str> {
+    if message.announcement_parent().is_some() {
+        return None;
+    }
+    match &message.content {
+        Content::Image { media, .. }
+        | Content::Video {
+            media, note: false, ..
+        } => media.album.as_deref().filter(|id| !id.is_empty()),
+        _ => None,
+    }
+}
+
+/// The consecutive messages belonging to the protocol album around `index`:
+/// the same non-empty album id, sender, direction and local calendar day.
+/// `None` when the message has no album id or stands alone.
+pub fn protocol_album_at(messages: &[Message], index: usize) -> Option<(usize, &[Message])> {
+    let first = messages.get(index)?;
+    let album = album_id(first)?;
+    let continues = |earlier: &Message, later: &Message| {
+        album_id(earlier) == Some(album)
+            && album_id(later) == Some(album)
+            && earlier.from_me == later.from_me
+            && earlier.sender == later.sender
+            && crate::util::day_key(earlier.timestamp) == crate::util::day_key(later.timestamp)
+    };
+    let mut start = index;
+    while start > 0 && continues(&messages[start - 1], &messages[start]) {
+        start -= 1;
+    }
+    let mut end = index + 1;
+    while end < messages.len() && continues(&messages[end - 1], &messages[end]) {
+        end += 1;
+    }
+    (end > start + 1).then(|| (start, &messages[start..end]))
+}
+
 /// How many chats a message may be forwarded to at once, as on WhatsApp.
 pub const FORWARD_LIMIT: usize = 5;
 
@@ -3870,6 +4248,9 @@ pub fn forward_limit(frequently_forwarded: bool) -> usize {
         FORWARD_LIMIT
     }
 }
+
+/// The draft the composer holds: its account, chat and edited message.
+pub type DraftOwner = (AccountId, Option<ChatId>, Option<String>);
 
 /// How long a pinned message stays pinned, matching WhatsApp's choices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3909,6 +4290,7 @@ pub enum Action {
     /// Steps back to the previously visited page, chat, or dialog, as a
     /// browser's back button does.
     NavigateBack,
+    SwitchRecentChat,
     /// Steps forward again after a back step.
     NavigateForward,
     OpenChat(ChatId),
@@ -3967,6 +4349,24 @@ pub enum Action {
         video: bool,
         proxy: crate::proxy::CallProxyKey,
     },
+    /// Plays or pauses a status's downloaded video in the viewer.
+    PlayStatusVideo {
+        id: String,
+        path: PathBuf,
+    },
+    /// Likes a status, or takes the like back.
+    LikeStatus {
+        id: String,
+        sender: ChatId,
+    },
+    /// Opens the status privacy page over the composer, or closes it.
+    ShowStatusPrivacy(bool),
+    /// Picks who sees our status updates on the privacy page.
+    SetStatusAudienceMode(StatusAudienceMode),
+    /// Adds someone to the privacy page's list, or takes them off it.
+    ToggleStatusAudiencePerson(ChatId),
+    /// Saves the privacy page's choice to WhatsApp.
+    SaveStatusAudience,
     /// Answers the ringing incoming call.
     AnswerCall,
     /// Confirms answering this generation around the proxy.
@@ -3981,6 +4381,9 @@ pub enum Action {
     SetCallSpeakerMuted(bool),
     /// Turns the current call's camera on or off.
     SetCallCamera(bool),
+    /// Starts sharing our screen in the current call, which first asks the system what to share,
+    /// or stops sharing it.
+    SetCallScreenShare(bool),
     /// Rebinds the current call's microphone; `None` is the system default.
     SetCallMicrophone(Option<String>),
     /// Rebinds the current call's speaker; `None` is the system default.
@@ -3994,6 +4397,8 @@ pub enum Action {
     /// Takes the call surface full screen, or leaves full screen again. The window moves; the call
     /// does not.
     ToggleCallFullscreen,
+    /// Pops the active call into a floating Picture-in-Picture window, or returns it to the window.
+    ToggleCallPip,
     /// Creates and opens a chat for a contact without one.
     StartChat {
         id: ChatId,
@@ -4070,19 +4475,35 @@ pub enum Action {
         /// The name the card shows: how the contact is named here.
         name: String,
     },
+
+    /// One contact or a bundle, with each phone address and its display name.
+    SendContacts {
+        account: AccountId,
+        chat: ChatId,
+        contacts: Vec<(ChatId, String)>,
+    },
     ReplyInteractive {
         chat: ChatId,
         message: String,
         button: usize,
         choice: Option<usize>,
     },
+    SendEvent(ChatId),
+    RespondEvent {
+        chat: ChatId,
+        id: String,
+        answer: Attendance,
+    },
     CreatePoll {
         chat: ChatId,
         draft: PollDraft,
     },
+    /// Asks the phone for a poll's earlier votes. `again` asks even for a
+    /// poll whose votes should all be here, because the reader wants to.
     RefreshPoll {
         chat: ChatId,
         message: String,
+        again: bool,
     },
     VotePoll {
         chat: ChatId,
@@ -4108,6 +4529,17 @@ pub enum Action {
     },
     /// Requests messages older than the local archive, for the reader.
     FetchOlder(ChatId),
+    /// Asks for a profile picture that is not in the cache yet. Views
+    /// queue this instead of asking from inside a frame; applying it
+    /// asks the named account's backend once per id and size, even if
+    /// another account is on screen by then.
+    FetchAvatar {
+        account: AccountId,
+        id: String,
+        full: bool,
+    },
+    RecoverHistory(ChatId),
+    CancelHistoryRecovery(ChatId),
     ReloadHistory {
         chat: ChatId,
         message: String,
@@ -4144,8 +4576,14 @@ pub enum Action {
         message: String,
         path: PathBuf,
     },
+    /// Resumes a saved clip in its own chat, even when that chat is off screen.
+    ResumeVoice {
+        chat: ChatId,
+        message: String,
+    },
     /// Seeks to a fraction from 0 to 1 and starts playback.
     SeekVoice {
+        chat: ChatId,
         message: String,
         path: PathBuf,
         fraction: f32,
@@ -4153,10 +4591,19 @@ pub enum Action {
     /// Plays or pauses the clip in the player from the bar another chat
     /// shows it in.
     ToggleVoice,
-    /// Stops the clip in the player.
+    /// Stops the clip in the player or dismisses its saved bar.
     StopVoice,
+    /// Stops an audio sticker's own sound, leaving any saved message place.
+    StopStickerSound {
+        chat: ChatId,
+        message: String,
+    },
     /// Sets the voice playback speed to one of the supported speeds.
     SetVoiceSpeed(f32),
+    SetAudioControls {
+        message: String,
+        controls: crate::audio::Enhancements,
+    },
     /// Plays or pauses a downloaded video inside its message.
     PlayVideo {
         message: String,
@@ -4164,6 +4611,9 @@ pub enum Action {
     },
     /// Plays a video in the open chat once its download finishes.
     PlayVideoWhenDownloaded(String),
+    /// Plays a voice message or audio file in the open chat once its
+    /// download finishes.
+    PlayVoiceWhenDownloaded(String),
     /// Jumps to a fraction from 0 to 1 of the playing video.
     SeekVideo {
         message: String,
@@ -4171,6 +4621,8 @@ pub enum Action {
     },
     /// Mutes or unmutes video playback.
     ToggleVideoSound,
+    /// Sets the video output volume from 0 to 1.
+    SetVideoVolume(f32),
     /// Plays videos at the next of 1x, 1.5x and 2x.
     CycleVideoSpeed,
     /// Plays a downloaded video, or a motion photo's clip (`message` is then
@@ -4183,6 +4635,7 @@ pub enum Action {
     /// Starts, cancels, or sends a voice recording.
     StartRecording,
     CancelRecording,
+    NextRecordingDraft,
     SendRecording,
     /// Pauses the voice recording, keeping what it has so far, or records
     /// again after a pause.
@@ -4224,10 +4677,64 @@ pub enum Action {
     ZoomImageOut,
     FitImage,
     CloseImagePreview,
+    /// Opens a downloaded PDF in the native document viewer.
+    PreviewPdf(PathBuf),
+    /// Moves the PDF viewer one page backward or forward.
+    PdfPage(i8),
+    /// Records the PDF page and position reached by scrolling after drawing.
+    /// The viewport and page-relative fraction let a later frame restore the
+    /// reading edge after reflow.
+    PdfScrolled {
+        page: usize,
+        /// Fraction of the drawn page height below its top edge.
+        fraction: f32,
+        /// Horizontal viewport centre relative to the drawn page width.
+        horizontal: f32,
+        /// Whether any part of the active text selection intersects the viewport.
+        selection_visible: bool,
+        viewport: (f32, f32),
+    },
+    /// Acknowledges the page or match jump the PDF view used in this frame.
+    /// A newer navigation queued in the same batch has a different generation.
+    PdfJumpApplied(u64),
+    /// Requests rasters for the PDF pages the view drew in this frame.
+    PdfRequestVisible {
+        viewport: (f32, f32),
+        pixels_per_point: f32,
+        max_texture_side: usize,
+        visible: (usize, usize),
+    },
+    /// Selects PDF text from a pointer position after drawing.
+    PdfSelectText {
+        pointer: (f32, f32),
+        geometry: Vec<PageGeometry>,
+        extend: bool,
+    },
+    /// Clears the PDF text selection after drawing.
+    PdfClearSelection,
+    /// Multiplies the PDF viewer's zoom by this factor.
+    ZoomPdfBy(f32),
+    /// Fits the current PDF page to the viewer.
+    FitPdf,
+    /// Opens and focuses the PDF viewer's text search field.
+    PdfFind,
+    /// Applies text edited in the PDF search field after the frame.
+    SetPdfQuery(String),
+    /// Closes the PDF viewer's text search bar and clears matches.
+    ClosePdfSearch,
+    /// Moves to the next or previous text match, wrapping around.
+    PdfMatch(i8),
+    /// Copies the selected PDF text, if any.
+    PdfCopySelection,
+    SaveHighlightedPdf,
+    /// Closes the PDF viewer.
+    ClosePdfPreview,
     /// Shows a downloaded sticker large, with a favorite toggle.
     PreviewSticker(PathBuf),
     CloseStickerPreview,
     OpenFile(PathBuf),
+    /// Copies a saved attachment through the native desktop drag protocol.
+    DragAttachment(PathBuf),
     /// Opens ZapFast's log, or shows it in its folder when no application
     /// takes it, and says so when neither works.
     OpenLog(PathBuf),
@@ -4247,9 +4754,10 @@ pub enum Action {
         path: PathBuf,
         name: String,
     },
-    /// Saves a group of downloaded album attachments into one chosen folder.
+    /// Saves a group of downloaded attachments and generated text files into one chosen folder.
     SaveAttachments {
         files: Vec<(PathBuf, String)>,
+        text_files: Vec<(String, String)>,
     },
     OpenUrl(String),
     /// Joins a call link once its confirmation is accepted.
@@ -4272,6 +4780,7 @@ pub enum Action {
         message: String,
     },
     CancelReply,
+    NextReplyDraft,
     /// Stops sending the file with this upload id.
     CancelUpload(u64),
     /// Takes away the link preview above the composer, for its link only:
@@ -4368,6 +4877,21 @@ pub enum Action {
         start: usize,
         end: usize,
     },
+    /// Replaces an emoticon finished by a typed space or new line with its
+    /// emoji. `start..end` must still hold `emoticon`; `cursor` is the
+    /// composer's character cursor after the space, before the change.
+    ReplaceEmoticon {
+        /// The draft it was finished in; a different draft drops it.
+        owner: DraftOwner,
+        start: usize,
+        end: usize,
+        emoticon: String,
+        emoji: String,
+        cursor: usize,
+    },
+    /// Backspace right after a conversion: puts the emoticon back and keeps
+    /// it as text.
+    UndoEmoticon,
     CloseEmojiSuggestions,
     /// Replaces the active `@` query with a selected group member.
     InsertMention {
@@ -4439,6 +4963,16 @@ pub enum Action {
         last: String,
         to_phone: Option<bool>,
     },
+    /// Opens the new-contact editor with this number (and any name
+    /// already known) filled in, for a contact that has no name to
+    /// save yet. Dropped when the named account is no longer on
+    /// screen at apply time.
+    OpenNewContactEditor {
+        account: AccountId,
+        phone: String,
+        first: String,
+        last: String,
+    },
     /// Searches GIFs or lists trending results for an empty query.
     SearchGifs(String),
     MoreGifs,
@@ -4448,6 +4982,8 @@ pub enum Action {
         start: usize,
         end: usize,
     },
+    /// Puts the formatting bar away until the selection changes.
+    CloseFormatBar,
     /// Copies the composer's selected character range.
     CopyComposer {
         start: usize,
@@ -4500,6 +5036,11 @@ pub enum Action {
     SetChatFilter(ChatFilter),
     /// Picks the chip the Calls page's history shows.
     SetCallFilter(CallFilter),
+    RemoveCallLogEntry {
+        account: AccountId,
+        chat: ChatId,
+        message: String,
+    },
     ClearCallLog(AccountId),
     /// Picks the label the chat list shows; `None` shows every chat.
     SelectLabel(Option<String>),
@@ -4523,15 +5064,67 @@ pub enum Action {
         community: ChatId,
         subgroup: ChatId,
     },
+    /// Creates a new WhatsApp Community.
+    CreateCommunity {
+        name: String,
+        description: String,
+        create_general_chat: bool,
+    },
+    /// Links existing groups into a community.
+    LinkCommunitySubgroups {
+        community: ChatId,
+        subgroups: Vec<ChatId>,
+    },
+    /// Creates a new group linked to a community.
+    CreateCommunitySubgroup {
+        community: ChatId,
+        name: String,
+        participants: Vec<ChatId>,
+    },
+    /// Unlinks a subgroup from its community.
+    UnlinkCommunitySubgroup {
+        community: ChatId,
+        subgroup: ChatId,
+        remove_orphan_members: bool,
+    },
+    /// Deactivates a community while keeping its subgroups as standalone groups.
+    DeactivateCommunity(ChatId),
+    /// Updates a community's name and/or description (`None` leaves the field unchanged;
+    /// `Some("")` for `description` clears it).
+    UpdateCommunityInfo {
+        community: ChatId,
+        name: Option<String>,
+        description: Option<String>,
+    },
+    /// Adds contacts to a community.
+    AddCommunityMembers {
+        community: ChatId,
+        members: Vec<ChatId>,
+    },
+    /// Promotes, demotes, or removes a member of a community.
+    ChangeCommunityMember {
+        community: ChatId,
+        member: ChatId,
+        change: CommunityMemberChange,
+    },
+    /// Loads participants across all linked groups of a community.
+    LoadCommunityMembers(ChatId),
     /// Replaces the labels worn by one chat.
     SetChatLabels {
         chat: ChatId,
         labels: Vec<String>,
     },
-    /// Creates a label from the name and colour in the manager dialog.
+    /// Adds or removes a single label on one chat without touching other labels.
+    ToggleChatLabel {
+        chat: ChatId,
+        label: String,
+        assigned: bool,
+    },
+    /// Creates a label from the name, colour, and sync choice in the manager dialog.
     CreateLabel {
         name: String,
         color_hex: String,
+        sync: bool,
     },
     /// Renames and recolours a label.
     UpdateLabel {
@@ -4539,6 +5132,13 @@ pub enum Action {
         name: String,
         color_hex: String,
     },
+    /// Moves a label up (`up == true`) or down (`up == false`) in display order.
+    ReorderLabel {
+        id: String,
+        up: bool,
+    },
+    /// Promotes a local-only label so it syncs as a WhatsApp List.
+    PromoteLabelToWhatsApp(String),
     /// Deletes a label and takes it off every chat.
     DeleteLabel(String),
     /// Shows or leaves the archived chats.
@@ -4577,6 +5177,10 @@ pub enum Action {
     CreateGroup,
     /// Asks WhatsApp for a group's invite link, for the info panel.
     FetchInviteLink(ChatId),
+    JoinRequests {
+        chat: ChatId,
+        decision: Option<(ChatId, bool)>,
+    },
     /// Copies the group's invite link, once it is known, with a toast.
     CopyInviteLink(ChatId),
     /// Revokes the group's invite link; WhatsApp answers with a new one.
@@ -4601,8 +5205,24 @@ pub enum Action {
     /// Focuses the chat-list search and leaves the open chat alone.
     FocusChatList,
     FocusSearch,
+    /// Opens or closes the floating `<Cmd+P>` fuzzy Quick-Switcher palette.
+    ToggleQuickSwitcher,
+    /// Dismisses the Quick-Switcher without changing the open chat.
+    CloseQuickSwitcher,
+    /// Jumps straight to a chat picked in the Quick-Switcher (closing any
+    /// open photo viewer, switching accounts if needed, and focusing the
+    /// composer).
+    QuickSwitch {
+        account: AccountId,
+        chat: ChatId,
+    },
+    /// Steps through MRU chats (`+1` forward, `-1` backward) via `Ctrl+Tab`
+    /// / `Ctrl+Shift+Tab`.
+    StepMruChat(i8),
     /// Focuses the search field on the Settings page.
     FocusSettingsSearch,
+    /// Focuses the search field on the Communities page.
+    FocusCommunitiesSearch,
     /// Filters the Settings page to the rows matching this text.
     SearchSettings(String),
     FocusComposer,
@@ -4638,8 +5258,12 @@ pub enum Action {
     Search(String),
     /// Asks GitHub for a newer release now, whatever the setting says.
     CheckForUpdates,
+    SearchKind(SearchKind),
     ShowUpdate,
     CloseUpdate,
+    /// Closes the update banner and remembers that, so it does not come
+    /// back for that version.
+    DismissUpdate,
     DownloadUpdate,
     InstallUpdate,
     SetTheme(crate::settings::ThemeChoice),
@@ -4652,6 +5276,13 @@ pub enum Action {
     SetInterfaceLanguage(Option<crate::i18n::Locale>),
     SetCustomTheme(String),
     SetWallpaperColor(crate::settings::WallpaperColor),
+    /// Chooses the accent colour over the theme's own.
+    SetAccent(crate::settings::AccentColor),
+    /// The person's own accent colour, as sRGB.
+    SetCustomAccent([u8; 3]),
+    SetBubbleShape(crate::theme::BubbleShape),
+    /// The size of the text in message bubbles, in percent.
+    SetBubbleTextSize(u8),
     SetWallpaperDoodles(bool),
     /// Asks for an image to use as the chat wallpaper.
     PickWallpaperImage,
@@ -4723,6 +5354,11 @@ pub enum Action {
         chat: ChatId,
         description: String,
     },
+    /// Saves our own group tag. Empty removes it.
+    SaveMemberTag {
+        chat: ChatId,
+        tag: String,
+    },
     /// Asks for a picture and makes it the group's photo.
     PickGroupPicture(ChatId),
     /// Removes the group's photo.
@@ -4731,6 +5367,8 @@ pub enum Action {
     SetDownloadFolder(Option<PathBuf>),
     /// Keeps archived chats archived when a new message comes, or not.
     SetKeepChatsArchived(bool),
+    /// Turns bidirectional WhatsApp Lists sync on or off across accounts.
+    SetSyncWhatsAppLists(bool),
     /// Saves the proxy setting and reconnects. Empty follows the environment.
     SetProxy(String),
     /// Picks the microphone, speaker or camera every recording, sound and call uses; `None` is
@@ -4800,14 +5438,18 @@ pub enum Action {
     RemovePending(usize),
     /// Sends the one eligible staged photo as a WhatsApp view-once message.
     SetPendingViewOnce(bool),
+    /// Asks for a staged pasted picture's preview with `side` pixels on its
+    /// longer side, as many as the stage draws it with.
+    SharpenStagedPicture {
+        target: crate::app::AttachmentId,
+        side: usize,
+    },
     /// Opens the cropper on a staged picture.
     EditPicture(crate::app::AttachmentId),
     /// Keeps the crop and the turn, replacing the staged picture.
     ApplyPictureEdit,
     /// Closes the cropper, leaving the staged picture as it was.
     CancelPictureEdit,
-    /// Read the colours the open editor paints pixelated regions in.
-    SamplePicture,
     /// Removes all pending attachments and keeps the composer draft.
     ClearPending,
 }
@@ -4876,12 +5518,32 @@ mod storage_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn facebook_watch_urls_match_a_path_segment() {
+        for (path, expected) in [
+            ("/watch", true),
+            ("/watch/live", true),
+            ("/watchlist", false),
+        ] {
+            let preview = crate::model::LinkPreview {
+                url: format!("https://www.facebook.com{path}"),
+                title: None,
+                description: None,
+                video: false,
+                image: None,
+                image_sha256: None,
+            };
+            assert_eq!(preview.is_video(), expected, "{path}");
+        }
+    }
+
     /// Checks compatibility with older archived quotes that omitted a source chat.
     #[test]
     fn archived_quotes_without_a_source_chat_remain_readable() {
         let old = r#"{"id":"original","sender":"sender@lid","sender_name":null,"summary":"Fixture","mentions":[]}"#;
         let mut quote: super::Quoted = serde_json::from_str(old).unwrap();
         assert_eq!(quote.chat, None);
+        assert!(!quote.announcement_reply);
         quote.chat = Some("fixture@g.us".into());
         let stored = serde_json::to_string(&quote).unwrap();
         assert_eq!(
@@ -5248,202 +5910,6 @@ mod tests {
         assert_eq!(edit.turns, 0, "the turn goes back too");
         assert_eq!(edit.displayed_size(), (800, 600));
         assert_eq!(edit.crop, PictureCrop::full(800, 600));
-    }
-
-    fn pen() -> super::Brush {
-        super::Brush::default()
-    }
-
-    fn drawn(edit: &mut PictureEdit, from: super::Point, to: super::Point) {
-        edit.begin_mark(pen(), from);
-        edit.extend_mark(to, 1.0);
-        edit.finish_mark();
-    }
-
-    #[test]
-    fn a_point_turned_and_turned_back_lands_where_it_started() {
-        use super::{turned_point, unturned_point};
-        let (width, height) = (800, 600);
-        let point = [100.0, 50.0];
-        // A quarter clockwise puts the top-left corner at the top right of
-        // a picture 600 wide.
-        assert_eq!(turned_point([0.0, 0.0], 1, width, height), [600.0, 0.0]);
-        assert_eq!(turned_point(point, 1, width, height), [550.0, 100.0]);
-        assert_eq!(turned_point(point, 2, width, height), [700.0, 550.0]);
-        assert_eq!(turned_point(point, 3, width, height), [50.0, 700.0]);
-        for turns in 0..8 {
-            let shown = turned_point(point, turns, width, height);
-            assert_eq!(
-                unturned_point(shown, turns, width, height),
-                point,
-                "{turns}"
-            );
-        }
-    }
-
-    #[test]
-    fn undo_takes_the_latest_mark_back_and_redo_returns_it() {
-        let mut edit =
-            PictureEdit::new(0, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600);
-        drawn(&mut edit, [10.0, 10.0], [20.0, 20.0]);
-        drawn(&mut edit, [30.0, 30.0], [40.0, 40.0]);
-        assert_eq!(edit.marks.len(), 2);
-        let latest = edit.marks[1].clone();
-        edit.undo();
-        assert_eq!(edit.marks.len(), 1);
-        edit.redo();
-        assert_eq!(edit.marks.last(), Some(&latest));
-        edit.undo();
-        edit.undo();
-        edit.undo();
-        assert!(edit.marks.is_empty(), "nothing left to undo");
-        edit.redo();
-        assert_eq!(edit.marks.len(), 1, "the oldest comes back first");
-        drawn(&mut edit, [50.0, 50.0], [60.0, 60.0]);
-        edit.redo();
-        assert_eq!(edit.marks.len(), 2);
-        assert!(edit.undone.is_empty());
-    }
-
-    #[test]
-    fn picking_another_tool_keeps_the_mark_being_drawn() {
-        let mut edit =
-            PictureEdit::new(0, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600);
-        let mut brush = pen();
-        edit.begin_mark(brush, [10.0, 10.0]);
-        edit.extend_mark([20.0, 20.0], 1.0);
-        edit.pick_tool(&mut brush, super::PictureTool::Pen);
-        assert!(edit.drawing.is_some(), "the tool in use goes on drawing");
-        edit.pick_tool(&mut brush, super::PictureTool::Crop);
-        assert_eq!(brush.tool, super::PictureTool::Crop);
-        assert!(edit.drawing.is_none());
-        assert_eq!(edit.marks.len(), 1, "the line so far is kept");
-        edit.undo();
-        assert!(edit.marks.is_empty(), "and Undo takes it back");
-    }
-
-    #[test]
-    fn marks_stay_inside_the_picture_and_shapes_need_some_size() {
-        let mut edit =
-            PictureEdit::new(0, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600);
-        let arrow = super::Brush {
-            tool: super::PictureTool::Arrow,
-            ..pen()
-        };
-        edit.begin_mark(arrow, [5.0, 5.0]);
-        edit.finish_mark();
-        assert!(edit.marks.is_empty(), "a click draws no arrow");
-        edit.begin_mark(arrow, [-50.0, 5.0]);
-        edit.extend_mark([900.0, 700.0], 1.0);
-        edit.finish_mark();
-        assert!(matches!(
-            edit.marks[0],
-            super::Mark::Arrow {
-                from: [0.0, 5.0],
-                to: [800.0, 600.0],
-                ..
-            }
-        ));
-        edit.begin_mark(pen(), [5.0, 5.0]);
-        edit.finish_mark();
-        assert_eq!(edit.marks.len(), 2);
-        edit.begin_mark(
-            super::Brush {
-                tool: super::PictureTool::Crop,
-                ..pen()
-            },
-            [5.0, 5.0],
-        );
-        assert!(edit.drawing.is_none());
-    }
-
-    /// A drag along the picture's top edge spans no rows, so it pixelates
-    /// nothing and leaves nothing to undo.
-    #[test]
-    fn a_pixelated_region_without_a_block_is_not_kept() {
-        let mut edit =
-            PictureEdit::new(0, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600);
-        let pixelate = super::Brush {
-            tool: super::PictureTool::Pixelate,
-            ..pen()
-        };
-        edit.begin_mark(pixelate, [10.0, -5.0]);
-        edit.extend_mark([200.0, -40.0], 1.0);
-        edit.finish_mark();
-        assert!(edit.marks.is_empty(), "nothing pixelated along the edge");
-        edit.begin_mark(pixelate, [10.0, 0.0]);
-        edit.extend_mark([200.0, 3.0], 1.0);
-        edit.finish_mark();
-        assert_eq!(edit.marks.len(), 1, "a sliver still covers a row of blocks");
-    }
-
-    #[test]
-    fn reset_takes_the_marks_away_and_a_turn_keeps_them() {
-        let mut edit =
-            PictureEdit::new(0, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600);
-        drawn(&mut edit, [10.0, 10.0], [20.0, 20.0]);
-        drawn(&mut edit, [30.0, 30.0], [40.0, 40.0]);
-        edit.undo();
-        let turned = edit.clone().turned(true);
-        assert_eq!(turned.marks, edit.marks, "marks are in the source's pixels");
-        let reset = turned.reset();
-        assert!(reset.marks.is_empty());
-        assert!(reset.undone.is_empty(), "nothing to redo after a reset");
-    }
-
-    #[test]
-    fn reopening_an_edit_keeps_its_marks() {
-        let mut edit =
-            PictureEdit::new(3, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600)
-                .turned(true);
-        drawn(&mut edit, [10.0, 10.0], [20.0, 20.0]);
-        let again = PictureEdit::reopened(3, edit.origin());
-        assert_eq!(again.marks, edit.marks);
-        assert_eq!((again.turns, again.crop), (edit.turns, edit.crop));
-    }
-
-    #[test]
-    fn lines_keep_their_weight_against_the_picture() {
-        use super::Thickness;
-        assert_eq!(Thickness::Medium.pixels(1000, 400), 8.0);
-        assert_eq!(Thickness::Thick.pixels(300, 2000), 32.0);
-        assert_eq!(
-            Thickness::Thin.pixels(100, 100),
-            2.0,
-            "never thinner than 2"
-        );
-    }
-
-    #[test]
-    fn pixelated_blocks_cover_the_region_on_the_pictures_grid() {
-        use super::{pixel_block, pixel_cells};
-        assert_eq!(pixel_block(100, 100), 8);
-        assert_eq!(pixel_block(1200, 900), 20);
-        // From the middle of one block to the middle of another: both whole.
-        let cells = pixel_cells([12.0, 3.0], [21.0, 9.0], 100, 100);
-        assert_eq!(
-            cells,
-            [
-                [8, 0, 16, 8],
-                [16, 0, 24, 8],
-                [8, 8, 16, 16],
-                [16, 8, 24, 16]
-            ]
-        );
-        // Dragged backwards, and past the edge, the blocks stay inside.
-        let edge = pixel_cells([100.0, 100.0], [95.0, 97.0], 100, 100);
-        assert_eq!(edge, [[88, 96, 96, 100], [96, 96, 100, 100]]);
-    }
-
-    #[test]
-    fn an_arrows_barbs_spread_back_from_its_point() {
-        let [left, right] = super::arrow_barbs([0.0, 0.0], [100.0, 0.0], 5.0);
-        assert!(left[0] < 100.0 && right[0] < 100.0);
-        assert!(
-            (left[1] + right[1]).abs() < 1e-4,
-            "symmetric about the shaft"
-        );
-        assert!((left[0] - (100.0 - 20.0 * 30f32.to_radians().cos())).abs() < 1e-3);
     }
 
     use super::*;
@@ -5959,6 +6425,8 @@ mod tests {
     fn stored_summaries_translate_only_their_labels() {
         use crate::i18n::Locale;
         let quote = |labelled| Quoted {
+            announcement_reply: false,
+            announcement_parent: None,
             chat: None,
             id: "quoted".into(),
             sender: "ada@s.whatsapp.net".into(),
@@ -6216,6 +6684,9 @@ mod tests {
                     // Typed without the scheme, previewed with it: one link.
                     text: "see spotifast.rocks".into(),
                     preview: Some(LinkPreview {
+                        image_sha256: None,
+                        video: false,
+                        image: None,
                         url: "https://spotifast.rocks/".into(),
                         title: Some("Spotifast".into()),
                         description: None,
@@ -6291,5 +6762,80 @@ mod tests {
         assert_eq!(listed.links.len(), MEDIA_LIST_LIMIT, "cut to what is shown");
         assert!(listed.links_truncated, "600 addresses do not fit");
         assert!(!listed.media_truncated && !listed.docs_truncated);
+    }
+
+    #[test]
+    fn an_empty_album_id_is_not_a_protocol_album() {
+        let picture = |id: &str| super::Message {
+            id: id.into(),
+            chat: "chat@example".into(),
+            sender: "alice".into(),
+            sender_name: None,
+            from_me: false,
+            timestamp: 1,
+            history_order: None,
+            content: super::Content::Image {
+                motion: None,
+                caption: None,
+                media: super::Media {
+                    mime: "image/jpeg".into(),
+                    size: 1,
+                    width: Some(640),
+                    height: Some(480),
+                    album: Some(String::new()),
+                    path: None,
+                    state: super::MediaState::Idle,
+                },
+            },
+            status: super::Delivery::None,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        };
+        let rows = vec![picture("one"), picture("two")];
+        assert_eq!(super::album_id(&rows[0]), None);
+        assert!(super::protocol_album_at(&rows, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod member_tag_tests {
+    use super::*;
+
+    #[test]
+    fn clearing_our_member_tag_keeps_phone_keyed_identity_aliases() {
+        let lid = "200@lid";
+        let phone = "15550000001@s.whatsapp.net";
+        let mut chat = Chat::new("fixture@g.us".into(), "Fixture".into());
+        chat.participants = vec![lid.into()];
+        chat.group_settings = Some(GroupSettings {
+            member_tags_enabled: Some(true),
+            member_tags: Some([(phone.into(), "Treasurer".into())].into()),
+            member_identities: Some(
+                [(
+                    phone.into(),
+                    GroupMemberIdentity {
+                        username: Some("@fixture".into()),
+                        phone_visible: false,
+                    },
+                )]
+                .into(),
+            ),
+            member_aliases: [(lid.into(), phone.into()), ("201@lid".into(), phone.into())].into(),
+            ..Default::default()
+        });
+        assert!(chat.update_own_member_tag(&[lid, phone], String::new()));
+        for id in [lid, phone, "201@lid"] {
+            assert_eq!(chat.member_tag(id), None);
+            let settings = chat.group_settings.as_ref().unwrap();
+            let identity = &settings.member_identities.as_ref().unwrap()[settings.member_id(id)];
+            assert_eq!(identity.username.as_deref(), Some("@fixture"));
+            assert!(!identity.phone_visible);
+        }
     }
 }

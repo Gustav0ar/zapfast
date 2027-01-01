@@ -1,11 +1,11 @@
 //! The left panel: the chat list.
 
+use crate::bidi::{PainterExt as _, ResponseExt as _};
 use egui::{Align, Frame, Key, Margin, Rect, Sense, Stroke, Vec2, pos2, vec2};
 
 use crate::app::App;
-use crate::bidi::{PainterExt as _, ResponseExt as _};
 use crate::model::{
-    Action, Chat, ChatActivity, ChatFilter, ChatId, Contact, Dialog, Message, Page,
+    Action, Chat, ChatActivity, ChatFilter, ChatId, Contact, Dialog, Message, Page, SearchKind,
 };
 use crate::theme::{self, Icon, Palette};
 
@@ -84,6 +84,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
 fn search_keyboard(app: &mut App, ui: &egui::Ui) {
     let field = egui::Id::unique("chat-search");
     if !ui.is_enabled()
+        || app.search_kind != SearchKind::All
         || app.search.trim().is_empty()
         || app.locked_folder_open()
         || app.secret_code_matched()
@@ -314,6 +315,15 @@ fn tab_title(app: &App, page: &Page) -> std::borrow::Cow<'static, str> {
     // translated, is one the template never hears of.
     match page {
         Page::Calls => crate::i18n::gettext(app.locale, "Calls"),
+        Page::Chats
+            if app.chat_filter == ChatFilter::Groups
+                && app.label_filter.is_none()
+                && !app.show_archived
+                && !app.searching()
+                && !app.locked_folder_open() =>
+        {
+            crate::i18n::gettext(app.locale, "Groups")
+        }
         Page::Updates => crate::i18n::gettext(app.locale, "Updates"),
         Page::Communities => crate::i18n::gettext(app.locale, "Communities"),
         _ => crate::i18n::gettext(app.locale, "Chats"),
@@ -355,7 +365,7 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
     if app.page == Page::Communities {
         let mut text = app.communities_search.clone();
         let hint = crate::i18n::gettext(app.locale, "Search communities or groups");
-        widgets::search_field(
+        let response = widgets::search_field(
             ui,
             app.locale,
             &palette,
@@ -365,6 +375,10 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
             width,
         )
         .tab_stop(Stop::Search);
+        if app.focus_communities_search {
+            app.focus_communities_search = false;
+            response.request_focus();
+        }
         app.communities_search = text;
         return;
     }
@@ -412,11 +426,76 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
         app.actions.push(Action::Search(text));
     }
     // A disabled field cannot take the keyboard; the request waits.
-    if app.focus_search && ui.is_enabled() {
+    let requested = app.focus_search && ui.is_enabled();
+    if requested {
         app.focus_search = false;
         response.request_focus();
     }
-    filter_chips(app, ui);
+    // Tabbing through an idle field must not replace the next Tab targets.
+    // A click or the search shortcut opens filters even before typing.
+    let filters = response.id.with("media-filters");
+    let open = ui.data(|data| data.get_temp::<bool>(filters).unwrap_or_default());
+    if !app.show_starred
+        && !app.locked_folder_open()
+        && !app.secret_code_matched()
+        && (app.searching() || requested || response.clicked() || open)
+    {
+        let active = search_types(app, ui) || response.has_focus();
+        ui.data_mut(|data| data.insert_temp(filters, active));
+    } else {
+        ui.data_mut(|data| data.remove::<bool>(filters));
+        filter_chips(app, ui);
+    }
+}
+
+fn search_types(app: &mut App, ui: &mut egui::Ui) -> bool {
+    let locale = app.locale;
+    use crate::i18n::gettext;
+    let types = [
+        (SearchKind::All, gettext(locale, "All")),
+        (SearchKind::Photos, gettext(locale, "Photos")),
+        (SearchKind::Videos, gettext(locale, "Videos")),
+        (SearchKind::Links, gettext(locale, "Links")),
+        (SearchKind::Gifs, gettext(locale, "GIFs")),
+        (SearchKind::Audio, gettext(locale, "Audio")),
+        (SearchKind::Documents, gettext(locale, "Docs")),
+        (SearchKind::Polls, gettext(locale, "Polls")),
+    ];
+    let mut active = false;
+    crate::rtl::wrapped_row(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        let columns = if ui.available_width() >= 464.0 {
+            8.0
+        } else {
+            4.0
+        };
+        let width = ((ui.available_width() + 4.0) / columns).floor() - 4.0;
+        for (i, (kind, label)) in types.iter().enumerate() {
+            let selected = app.search_kind == *kind;
+            let ink = if selected {
+                app.palette.accent
+            } else {
+                app.palette.text
+            };
+            let button =
+                egui::Button::new(egui::RichText::new(label.as_ref()).size(12.5).color(ink))
+                    .min_size(vec2(width.max(0.0), 24.0))
+                    .frame(false);
+            let response = ui.add(button).tab_stop(Stop::SearchType(i as u8));
+            active |= response.has_focus() || response.is_pointer_button_down_on();
+            if selected {
+                ui.painter().hline(
+                    response.rect.x_range(),
+                    response.rect.bottom(),
+                    egui::Stroke::new(1.5, ink),
+                );
+            }
+            if response.clicked() {
+                app.actions.push(Action::SearchKind(*kind));
+            }
+        }
+    });
+    active
 }
 
 /// A button on the right of the chat list header's first row.
@@ -426,6 +505,7 @@ enum HeaderButton {
     NewCall,
     ClearCallLog,
     NewStatus,
+    NewCommunity,
     RefreshCommunities,
     HideList,
 }
@@ -459,7 +539,7 @@ fn header_buttons(ctx: &egui::Context, calls: bool) -> Vec<HeaderButton> {
 /// new-call list or the starred messages, whose Back leads out of them.
 fn list_header_buttons(app: &App, ctx: &egui::Context) -> Vec<HeaderButton> {
     if app.page == Page::Communities {
-        return vec![HeaderButton::RefreshCommunities];
+        return vec![HeaderButton::NewCommunity, HeaderButton::RefreshCommunities];
     }
     let calls = app.page == Page::Calls;
     if app.page == Page::Updates {
@@ -553,6 +633,22 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                     app.actions.push(Action::ComposeStatus);
                 }
             }
+            HeaderButton::NewCommunity => {
+                if theme::icon_button(
+                    ui,
+                    Icon::Plus,
+                    HEADER_ICON,
+                    palette.secondary,
+                    palette.text,
+                    crate::i18n::gettext(app.locale, "New community").as_ref(),
+                )
+                .tab_stop(Stop::NewChat)
+                .clicked()
+                {
+                    app.actions
+                        .push(Action::ShowDialog(Dialog::CreateCommunity));
+                }
+            }
             HeaderButton::RefreshCommunities => {
                 if theme::icon_button(
                     ui,
@@ -562,7 +658,7 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                     palette.text,
                     crate::i18n::gettext(app.locale, "Refresh communities").as_ref(),
                 )
-                .tab_stop(Stop::NewChat)
+                .tab_stop(Stop::RefreshCommunities)
                 .clicked()
                 {
                     app.actions.push(Action::RefreshCommunities);
@@ -878,13 +974,15 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(4.0);
         })
     });
-    // Chips cut off at the edge fade into the panel, which says the row
-    // scrolls on.
-    // A translucent sidebar would show the fade as a band; the chips are
-    // only cut there.
-    if !palette.vibrant() {
-        widgets::fade_hidden_chips(ui, &output, rtl, palette.panel);
-    }
+    widgets::chip_scroll_controls(
+        ui,
+        &palette,
+        app.locale,
+        "chat-filters",
+        &output,
+        CHIP_FADE,
+        [Stop::FilterScrollLeft, Stop::FilterScrollRight],
+    );
     labels::chip_row(app, ui, &palette);
 }
 
@@ -972,10 +1070,11 @@ fn all_unread_list(app: &mut App, ui: &mut egui::Ui) {
     let mut clicked = Vec::new();
     let view: &App = app;
     let rows = &view.all_unread;
+    let height = row_layout(&view.palette).height;
     egui::ScrollArea::vertical()
         .id_salt("all-unread-list")
         .auto_shrink([false, false])
-        .show_rows(ui, theme::ROW_HEIGHT, rows.len(), |ui, range| {
+        .show_rows(ui, height, rows.len(), |ui, range| {
             for row in &rows[range] {
                 let response = ui
                     .push_id(("all-unread", row.account.as_str(), &row.chat), |ui| {
@@ -1009,7 +1108,7 @@ fn all_unread_row_ltr(app: &App, ui: &mut egui::Ui, row: &crate::app::UnreadRow)
     let palette = app.palette;
     let locale = app.locale;
     let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme::ROW_HEIGHT),
+        vec2(ui.available_width(), row_layout(&app.palette).height),
         Sense::click(),
     );
     theme::reveal_focus(&response);
@@ -1046,13 +1145,14 @@ fn all_unread_row_ltr(app: &App, ui: &mut egui::Ui, row: &crate::app::UnreadRow)
                 marked_unread: row.marked_unread,
                 mention: row.mention,
                 community: None,
+                mark: None,
                 muted: row.muted,
                 pinned: false,
             },
         );
         // The account it came to, ringed in the row's own colour, where
         // the chat list puts the disappearing-messages badge.
-        let avatar_rect = row_avatar(rect);
+        let avatar_rect = row_avatar(ui, rect, &palette);
         let badge = Rect::from_center_size(
             pos2(avatar_rect.right() - 4.0, avatar_rect.bottom() - 4.0),
             Vec2::splat(ACCOUNT_BADGE),
@@ -1319,7 +1419,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
         starred_list(app, ui);
         return;
     }
-    if !app.search.trim().is_empty() {
+    if app.searching() {
         results(app, ui);
         return;
     }
@@ -1361,16 +1461,21 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     }
     // Rows touch: one clickable surface from top to bottom, no gaps or rules.
     ui.spacing_mut().item_spacing.y = 0.0;
-    let row_height = theme::ROW_HEIGHT;
-    let total = order.len();
+    let layout = build_row_layout(app, order.iter().map(|&index| &app.chats[index]));
+    let first_row_height = layout.first_row_height();
     let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("chat-list")
         .auto_shrink([false, false]);
     let list_id = ui.make_persistent_id(egui::IdSalt::new("chat-list"));
+    let first_row_id = list_id.with("first-row-height");
+    let previous_first_row_height = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(first_row_id))
+        .unwrap_or(first_row_height);
     if let Some(offset) = widgets::take_scroll_offset(ui.ctx(), list_id) {
         scroll_area = scroll_area.vertical_scroll_offset(offset.y);
     }
-    if to_top && near_top(ui, "chat-list", row_height) {
+    if to_top && near_top(ui, "chat-list", previous_first_row_height) {
         scroll_area = scroll_area.vertical_scroll_offset(0.0);
     }
     let target_row = app.scroll_chat_into_view.as_ref().and_then(|target| {
@@ -1398,13 +1503,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
             .unwrap_or_default()
             .clamped_offset()
             .y;
-        let offset = row_scroll_offset(
-            current,
-            ui.available_height(),
-            target_row,
-            row_height,
-            ui.spacing().item_spacing.y,
-        );
+        let offset = layout.scroll_offset(current, ui.available_height(), target_row);
         scroll_area = scroll_area.vertical_scroll_offset(offset);
         app.scroll_chat_into_view = None;
     }
@@ -1414,18 +1513,23 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     } else {
         0.0
     };
-    let output = scroll_area.show_rows(ui, row_height, total, |ui, range| {
+    let output = scroll_area.show_viewport(ui, |ui, viewport| {
         if carried != 0.0 {
             ui.scroll_with_delta_animation(
                 vec2(0.0, carried),
                 egui::style::ScrollAnimation::none(),
             );
         }
-        for index in range {
+        let range = layout.visible_range(viewport);
+        let top_space = layout.offset_at(range.start);
+        if top_space > 0.0 {
+            ui.allocate_space(vec2(ui.available_width(), top_space));
+        }
+        for index in range.clone() {
             let chat = &app.chats[order[index]].clone();
             // Key by chat so an open menu survives list reordering.
             let response = ui
-                .push_id(("chat", &chat.id), |ui| row(app, ui, chat))
+                .push_id(("chat", &chat.id), |ui| row(app, ui, chat, true))
                 .inner;
             // Store the row rect for interaction tests.
             ui.ctx()
@@ -1438,10 +1542,21 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
                 app.actions.push(Action::KeepUnread(chat.id.clone()));
             }
         }
+        let drawn_bottom = if range.is_empty() {
+            top_space
+        } else {
+            layout.bottom_of(range.end - 1)
+        };
+        let bottom_space = (layout.total_height() - drawn_bottom).max(0.0);
+        if bottom_space > 0.0 {
+            ui.allocate_space(vec2(ui.available_width(), bottom_space));
+        }
     });
     if !copy {
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(shared_offset_id(), output.state.clamped_offset().y));
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(shared_offset_id(), output.state.clamped_offset().y);
+            data.insert_temp(first_row_id, first_row_height);
+        });
     }
     app.scroll_route
         .place(crate::app::ScrollPane::Chats, output.inner_rect);
@@ -1449,6 +1564,11 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     ui.ctx().data_mut(|data| {
         data.insert_temp(list_offset_id(), output.state.clamped_offset().y);
         data.insert_temp(list_offset_id().with("id"), output.id);
+        data.insert_temp(
+            list_offset_id().with("content_height"),
+            output.content_size.y,
+        );
+        data.insert_temp(list_offset_id().with("inner_rect"), output.inner_rect);
     });
 }
 
@@ -1486,7 +1606,7 @@ fn locked_entry(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let count = app.locked_count();
     let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme::ROW_HEIGHT),
+        vec2(ui.available_width(), row_layout(&app.palette).height),
         Sense::click(),
     );
     if ui.is_rect_visible(rect) {
@@ -1540,6 +1660,7 @@ fn locked_list(app: &mut App, ui: &mut egui::Ui) {
     }
     let chats: Vec<Chat> = chats.into_iter().cloned().collect();
     ui.spacing_mut().item_spacing.y = 0.0;
+    let layout = build_row_layout(app, chats.iter());
     let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("locked-chats")
         .auto_shrink([false, false]);
@@ -1553,21 +1674,160 @@ fn locked_list(app: &mut App, ui: &mut egui::Ui) {
             .unwrap_or_default()
             .clamped_offset()
             .y;
-        let offset = row_scroll_offset(
-            current,
-            ui.available_height(),
-            target_row,
-            theme::ROW_HEIGHT,
-            ui.spacing().item_spacing.y,
-        );
+        let offset = layout.scroll_offset(current, ui.available_height(), target_row);
         scroll_area = scroll_area.vertical_scroll_offset(offset);
         app.scroll_chat_into_view = None;
     }
-    scroll_area.show_rows(ui, theme::ROW_HEIGHT, chats.len(), |ui, range| {
-        for chat in &chats[range] {
-            ui.push_id(("chat", &chat.id), |ui| row(app, ui, chat));
+    scroll_area.show_viewport(ui, |ui, viewport| {
+        let range = layout.visible_range(viewport);
+        let top_space = layout.offset_at(range.start);
+        if top_space > 0.0 {
+            ui.allocate_space(vec2(ui.available_width(), top_space));
+        }
+        for chat in &chats[range.clone()] {
+            ui.push_id(("chat", &chat.id), |ui| row(app, ui, chat, true));
+        }
+        let drawn_bottom = if range.is_empty() {
+            top_space
+        } else {
+            layout.bottom_of(range.end - 1)
+        };
+        let bottom_space = (layout.total_height() - drawn_bottom).max(0.0);
+        if bottom_space > 0.0 {
+            ui.allocate_space(vec2(ui.available_width(), bottom_space));
         }
     });
+}
+
+fn row_height_for(app: &App, chat: &Chat) -> f32 {
+    if !app.settings.show_label_pills || !labels::has_chat_labels(app, chat) {
+        row_layout(&app.palette).height
+    } else {
+        row_layout(&app.palette).height + labels::CARD_PILL_ROW_EXTRA
+    }
+}
+
+enum RowLayout {
+    /// Every row shares the standard height; avoids allocating offset vectors.
+    Uniform { len: usize, height: f32 },
+    /// Rows may carry extra height (e.g. label pills).
+    Variable {
+        offsets: Vec<f32>,
+        heights: Vec<f32>,
+        total: f32,
+    },
+}
+
+impl RowLayout {
+    fn first_row_height(&self) -> f32 {
+        match self {
+            Self::Uniform { height, .. } => *height,
+            Self::Variable { heights, .. } => heights.first().copied().unwrap_or(theme::ROW_HEIGHT),
+        }
+    }
+
+    fn total_height(&self) -> f32 {
+        match self {
+            Self::Uniform { len, height } => *len as f32 * *height,
+            Self::Variable { total, .. } => *total,
+        }
+    }
+
+    fn offset_at(&self, index: usize) -> f32 {
+        match self {
+            Self::Uniform { len, height } => index.min(*len) as f32 * *height,
+            Self::Variable { offsets, total, .. } => offsets.get(index).copied().unwrap_or(*total),
+        }
+    }
+
+    fn bottom_of(&self, index: usize) -> f32 {
+        match self {
+            Self::Uniform { height, .. } => (index + 1) as f32 * *height,
+            Self::Variable {
+                offsets, heights, ..
+            } => offsets[index] + heights[index],
+        }
+    }
+
+    fn visible_range(&self, viewport: Rect) -> std::ops::Range<usize> {
+        match self {
+            Self::Uniform { len, height } => {
+                if *len == 0 || *height <= 0.0 {
+                    return 0..0;
+                }
+                let start = ((viewport.min.y / *height).floor().max(0.0) as usize).min(*len);
+                let end = ((viewport.max.y / *height).ceil().max(0.0) as usize).min(*len);
+                start.saturating_sub(1)..(end + 1).min(*len)
+            }
+            Self::Variable {
+                offsets, heights, ..
+            } => {
+                let len = offsets.len();
+                if len == 0 {
+                    return 0..0;
+                }
+                let mut lo = 0;
+                let mut hi = len;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if offsets[mid] + heights[mid] <= viewport.min.y {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let start = lo;
+                let end =
+                    start + offsets[start..].partition_point(|&offset| offset < viewport.max.y);
+                // Lay out one extra row on either side of the viewport (matching
+                // `ScrollArea::show_rows`), so Tab / Shift+Tab can focus the next
+                // off-screen row and scroll it into view.
+                start.saturating_sub(1)..(end + 1).min(len)
+            }
+        }
+    }
+
+    fn scroll_offset(&self, current: f32, viewport_height: f32, row: usize) -> f32 {
+        let (top, bottom) = match self {
+            Self::Uniform { height, .. } => {
+                let top = row as f32 * *height;
+                (top, top + *height)
+            }
+            Self::Variable {
+                offsets, heights, ..
+            } => (offsets[row], offsets[row] + heights[row]),
+        };
+        if top < current {
+            top
+        } else if bottom > current + viewport_height {
+            (bottom - viewport_height).max(0.0)
+        } else {
+            current
+        }
+    }
+}
+
+fn build_row_layout<'a>(app: &App, chats: impl ExactSizeIterator<Item = &'a Chat>) -> RowLayout {
+    if !app.settings.show_label_pills || app.labels.is_empty() {
+        return RowLayout::Uniform {
+            len: chats.len(),
+            height: row_layout(&app.palette).height,
+        };
+    }
+    let mut offsets = Vec::with_capacity(chats.len());
+    let mut heights = Vec::with_capacity(chats.len());
+    let mut cursor = 0.0;
+    for chat in chats {
+        let height = row_height_for(app, chat);
+        offsets.push(cursor);
+        heights.push(height);
+        cursor += height;
+    }
+    RowLayout::Variable {
+        offsets,
+        heights,
+        total: cursor,
+    }
 }
 
 /// Returns the smallest offset that fully reveals a fixed-height row.
@@ -1589,20 +1849,71 @@ fn row_scroll_offset(
     }
 }
 
+/// Match members by name or number, never by the text of their last message.
+/// Walk participant lists once even when several people match the search.
+fn shared_groups(app: &App, needle: &str, chats: &[usize], contacts: &[Contact]) -> Vec<usize> {
+    if needle.is_empty() || app.locked_folder_open() || app.secret_code_matched() {
+        return Vec::new();
+    }
+    let ours = app.our_ids();
+    let people: std::collections::HashSet<&str> = chats
+        .iter()
+        .map(|&i| &app.chats[i])
+        .filter(|c| !c.locked && !c.is_group() && app.chat_name_matches(c, needle))
+        .map(|c| c.id.as_str())
+        .chain(contacts.iter().map(|c| c.id.as_str()))
+        .filter(|id| !ours.contains(id))
+        .collect();
+    if people.is_empty() {
+        return Vec::new();
+    }
+    let listed: std::collections::HashSet<_> = chats
+        .iter()
+        .copied()
+        .filter(|&i| app.chats[i].is_group())
+        .collect();
+    app.chats
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            c.is_group()
+                && !c.left
+                && !c.locked
+                && !listed.contains(i)
+                && !app.is_community_parent(c)
+                && c.participants.iter().any(|id| people.contains(id.as_str()))
+                && c.participants.iter().any(|id| ours.contains(&id.as_str()))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// Search results grouped into chats, messages, and contacts.
 fn results(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
-    let chat_order = app.visible_chat_indices();
+    let all = app.search_kind == SearchKind::All;
+    let chat_order = if all {
+        app.visible_chat_indices()
+    } else {
+        Vec::new()
+    };
     let hits: Vec<Message> = app.search_hits.clone();
-    let contacts: Vec<Contact> = app.matching_contacts().into_iter().cloned().collect();
+    let contacts: Vec<Contact> = if all {
+        app.matching_contacts().into_iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
     let needle = crate::util::search_key(app.search.trim());
-    let offer_self = !needle.is_empty()
+    let groups = shared_groups(app, &needle, &chat_order, &contacts);
+    let offer_self = all
+        && !needle.is_empty()
         && app.offers_self(&needle)
         && !chat_order
             .iter()
             .any(|&index| app.me.as_deref() == Some(app.chats[index].id.as_str()));
-    let link = pasted_link(app);
+    // The locked folder's search field takes its secret code, not a link.
+    let link = crate::target::parse_link(&app.search).filter(|_| all && !app.locked_folder_open());
     if link.is_none()
         && chat_order.is_empty()
         && hits.is_empty()
@@ -1640,7 +1951,8 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
                     // open, so a row nothing would show keeps its height and
                     // nothing else. The row reached with the arrows is always
                     // laid out, so it can ask to be scrolled to.
-                    if !reveal && offscreen(ui, theme::ROW_HEIGHT) {
+                    let height = row_height_for(app, &app.chats[index]);
+                    if !reveal && offscreen(ui, height) {
                         // Out of the layout, like the virtualized chat list,
                         // but still announced: a screen reader keeps reading
                         // the results as it does everywhere else.
@@ -1652,7 +1964,7 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
                         let announcement = unread_announcement(locale, &title, &app.chats[index]);
                         ui.push_id(("chat", &id), |ui| {
                             let (_, placed) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), theme::ROW_HEIGHT),
+                                vec2(ui.available_width(), height),
                                 Sense::click(),
                             );
                             placed.widget_info(|| {
@@ -1672,18 +1984,12 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
                     }
                     let chat = app.chats[index].clone();
                     let response = ui
-                        .push_id(("chat", &chat.id), |ui| row(app, ui, &chat))
+                        .push_id(("chat", &chat.id), |ui| row(app, ui, &chat, false))
                         .inner;
                     if reveal {
                         response.scroll_to_me(None);
                         app.scroll_chat_into_view = None;
                     }
-                }
-            }
-            if !hits.is_empty() {
-                section(ui, &palette, &crate::i18n::gettext(locale, "Messages"));
-                for hit in &hits {
-                    ui.push_id(("hit", &hit.chat, &hit.id), |ui| hit_row(app, ui, hit));
                 }
             }
             if !contacts.is_empty() || offer_self {
@@ -1695,6 +2001,23 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
                     ui.push_id(("contact", &contact.id), |ui| {
                         contact_row(app, ui, &contact.id, false)
                     });
+                }
+            }
+            if !groups.is_empty() {
+                section(
+                    ui,
+                    &palette,
+                    &crate::i18n::gettext(locale, "Groups in common"),
+                );
+                for index in groups {
+                    let group = app.chats[index].clone();
+                    ui.push_id(("shared", &group.id), |ui| row(app, ui, &group, false));
+                }
+            }
+            if !hits.is_empty() {
+                section(ui, &palette, &crate::i18n::gettext(locale, "Messages"));
+                for hit in &hits {
+                    ui.push_id(("hit", &hit.chat, &hit.id), |ui| hit_row(app, ui, hit));
                 }
             }
             ui.add_space(8.0);
@@ -1781,7 +2104,7 @@ fn hit_row_ltr(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
         None => app.display_name_or(&hit.chat, None),
     };
     let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme::ROW_HEIGHT),
+        vec2(ui.available_width(), row_layout(&app.palette).height),
         Sense::click(),
     );
     theme::reveal_focus(&response);
@@ -1906,7 +2229,7 @@ pub(super) fn action_row(app: &App, ui: &mut egui::Ui, icon: Icon, label: &str) 
 fn action_row_ltr(app: &App, ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
     let palette = app.palette;
     let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme::ROW_HEIGHT),
+        vec2(ui.available_width(), row_layout(&app.palette).height),
         Sense::click(),
     );
     theme::reveal_focus(&response);
@@ -1959,7 +2282,7 @@ fn person_row_ltr(
 ) -> egui::Response {
     let palette = app.palette;
     let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme::ROW_HEIGHT),
+        vec2(ui.available_width(), row_layout(&app.palette).height),
         Sense::click(),
     );
     // Read as the name and number painted on it: the row draws its text
@@ -2038,6 +2361,7 @@ fn spring_load(app: &mut App, ui: &egui::Ui, chat: &ChatId, row: Rect, card: (Re
     // What is unfinished in the open chat would end with it, so it stays open.
     let reachable = ui.is_enabled()
         && !app.chat_in_progress()
+        && app.pdf_preview.is_none()
         && app
             .drop_pointer
             .and_then(|pointer| ui.ctx().layer_id_at(pointer))
@@ -2052,14 +2376,63 @@ fn spring_load(app: &mut App, ui: &egui::Ui, chat: &ChatId, row: Rect, card: (Re
     }
 }
 
-/// A chat's row, mirrored when the interface reads right to left.
-fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
-    let rtl = app.locale.rtl();
-    super::mirror::mirrored(ui, rtl, |ui| row_ltr(app, ui, chat))
+/// Size of the community mark before a chat row's name.
+const COMMUNITY_MARK: f32 = 15.0;
+
+/// The mark a community chat wears in the list, and what hovering it says:
+/// the community itself, its announcement group (which WhatsApp names after
+/// the community, so the two read alike), or a group linked to it, named
+/// when the community is among the account's chats and not locked away.
+pub fn community_mark(app: &App, chat: &Chat) -> Option<(Icon, String)> {
+    use crate::model::Community;
+    let community = chat.community.as_ref()?;
+    // A locked community stays unnamed while its folder is closed.
+    let parent = community
+        .id(&chat.id)
+        .and_then(|id| app.chat(id))
+        .filter(|parent| !parent.locked || app.locked_folder_open())
+        .map(|parent| app.chat_title(parent))
+        .filter(|name| !name.trim().is_empty());
+    let named = |text: std::borrow::Cow<'static, str>| {
+        text.replace("{community}", parent.as_deref().unwrap_or_default())
+    };
+    let locale = app.locale;
+    Some(match community {
+        Community::None => return None,
+        Community::Parent => (
+            Icon::Community,
+            crate::i18n::gettext(locale, "Community").into_owned(),
+        ),
+        Community::Announcements(_) => (
+            Icon::Megaphone,
+            if parent.is_some() {
+                named(crate::i18n::gettext(
+                    locale,
+                    "Announcements of the {community} community",
+                ))
+            } else {
+                crate::i18n::gettext(locale, "Community announcements").into_owned()
+            },
+        ),
+        Community::Group(_) => (
+            Icon::Community,
+            if parent.is_some() {
+                named(crate::i18n::gettext(
+                    locale,
+                    "Group in the {community} community",
+                ))
+            } else {
+                crate::i18n::gettext(locale, "Group in a community").into_owned()
+            },
+        ),
+    })
 }
 
-fn row_ltr(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
+/// One chat in the list. `community` draws the community mark before the
+/// name; search results leave it out and keep the name's full width.
+fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat, community: bool) -> egui::Response {
     let palette = app.palette;
+    let layout = row_layout(&palette);
     let locale = app.locale;
     let title = app.chat_title(chat);
     // While searching, the result reached with the arrows is the selection;
@@ -2072,10 +2445,14 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         .is_some_and(|selected| *selected == chat.id);
     let now = crate::util::now();
     let muted = chat.muted(now);
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme::ROW_HEIGHT),
-        Sense::click(),
-    );
+    let has_labels = app.settings.show_label_pills && labels::has_chat_labels(app, chat);
+    let row_height = if has_labels {
+        layout.height + labels::CARD_PILL_ROW_EXTRA
+    } else {
+        layout.height
+    };
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
     theme::reveal_focus(&response);
     // The preview area and the whole last message, when the row cuts it short.
     let mut full_preview: Option<(Rect, String, String)> = None;
@@ -2089,7 +2466,10 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     });
     if ui.is_rect_visible(rect) {
         let picture = app.avatar(&chat.id);
-        let community = super::communities::chat_badge(app, chat);
+        let badge = super::communities::chat_badge(app, chat);
+        let mark = (community && badge.is_none())
+            .then(|| community_mark(app, chat))
+            .flatten();
         let RowLine {
             left,
             line_y,
@@ -2113,9 +2493,8 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 marked_unread: chat.marked_unread,
                 // A mention calls even in a muted chat, as on WhatsApp.
                 mention: chat.unread > 0 && chat.unread_mention.is_some(),
-                community: community
-                    .as_ref()
-                    .map(|(name, color)| (name.as_str(), *color)),
+                mark: mark.as_ref().map(|(icon, label)| (*icon, label.as_str())),
+                community: badge.as_ref().map(|(name, color)| (name.as_str(), *color)),
                 muted,
                 pinned: chat.pinned,
             },
@@ -2138,29 +2517,56 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             widgets::line(
                 ui,
                 &who,
-                theme::medium(13.0),
+                theme::medium(layout.preview_size),
                 palette.accent,
                 badge_right - x,
                 1,
             )
         } else if let Some(draft) = app.draft_preview(&chat.id) {
-            // Unsent text waits here as in WhatsApp, marked in the accent.
             let label = format!("{} ", crate::i18n::gettext(app.locale, "Draft:"));
             let label = widgets::line(
                 ui,
                 &label,
-                theme::medium(13.0),
+                theme::medium(layout.preview_size),
                 palette.accent,
                 (badge_right - x) * 0.5,
                 1,
             );
             let width = label.size().x;
-            label.paint(ui, pos2(x, line_y), palette.accent);
-            x += width;
+            label.paint(
+                ui,
+                pos2(crate::rtl::text_left(ui, x, width), line_y),
+                palette.accent,
+            );
+            x = crate::rtl::ahead(ui, x, width);
+            use crate::app::DraftPreview;
+            let (text, icon) = match &draft {
+                DraftPreview::Text(text) => (std::borrow::Cow::Borrowed(text.as_str()), None),
+                DraftPreview::Photo => {
+                    (crate::i18n::gettext(app.locale, "Photo"), Some(Icon::Image))
+                }
+                DraftPreview::Video => {
+                    (crate::i18n::gettext(app.locale, "Video"), Some(Icon::Video))
+                }
+                DraftPreview::Audio => {
+                    (crate::i18n::gettext(app.locale, "Audio"), Some(Icon::Music))
+                }
+                DraftPreview::Document => (
+                    crate::i18n::gettext(app.locale, "Document"),
+                    Some(Icon::FileText),
+                ),
+            };
+            if let Some(icon) = icon
+                && badge_right - x > 18.0
+            {
+                let bounds = Rect::from_min_size(pos2(x, line_y + 1.0), Vec2::splat(14.0));
+                theme::paint_icon(ui, icon, bounds, 14.0, preview_color);
+                x = crate::rtl::ahead(ui, x, 18.0);
+            }
             widgets::line(
                 ui,
-                &draft,
-                theme::regular(13.0),
+                &text,
+                theme::regular(layout.preview_size),
                 preview_color,
                 (badge_right - x).max(0.0),
                 1,
@@ -2173,8 +2579,13 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 Some(crate::model::PreviewKind::MissedCall | crate::model::PreviewKind::Call)
             );
             if last.from_me && !is_call {
-                let tick_rect =
-                    Rect::from_center_size(pos2(x + 8.0, line_y + 8.0), Vec2::splat(16.0));
+                let tick_rect = Rect::from_center_size(
+                    pos2(
+                        crate::rtl::ahead(ui, x, layout.tick / 2.0),
+                        line_y + layout.line_center,
+                    ),
+                    Vec2::splat(layout.tick),
+                );
                 widgets::ticks(
                     ui,
                     &palette,
@@ -2186,7 +2597,7 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                         app.account_receipts_off,
                     ),
                 );
-                x += 20.0;
+                x = crate::rtl::ahead(ui, x, layout.tick + 4.0);
             } else if !last.from_me && chat.is_group() {
                 let sender = app.display_name_or(&last.sender, last.sender_name.as_deref());
                 let first = app.short_name(&last.sender, &sender);
@@ -2194,7 +2605,7 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 let sender = widgets::line(
                     ui,
                     &prefix,
-                    theme::regular(13.0),
+                    theme::regular(layout.preview_size),
                     preview_color,
                     (badge_right - x) * 0.5,
                     1,
@@ -2244,8 +2655,8 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                     .join(" ");
             let words = widgets::line(
                 ui,
-                &preview_words(locale, &text),
-                theme::regular(13.0),
+                &text.split_whitespace().collect::<Vec<_>>().join(" "),
+                theme::regular(layout.preview_size),
                 preview_color,
                 (badge_right - x).max(0.0),
                 1,
@@ -2269,9 +2680,37 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             }
             words
         } else {
-            widgets::line(ui, "", theme::regular(13.0), preview_color, 1.0, 1)
+            widgets::line(
+                ui,
+                "",
+                theme::regular(layout.preview_size),
+                preview_color,
+                1.0,
+                1,
+            )
         };
-        preview.paint(ui, pos2(x, line_y), preview_color);
+        preview.paint(
+            ui,
+            pos2(crate::rtl::text_left(ui, x, preview.size().x), line_y),
+            preview_color,
+        );
+        if has_labels {
+            let label_refs = labels::chat_labels(app, chat);
+            let (pill_left, pill_right) = if crate::rtl::enabled(ui) {
+                (rect.left() + layout.right_inset, left)
+            } else {
+                (left, rect.right() - layout.right_inset)
+            };
+            labels::paint_card_pills(
+                ui,
+                &palette,
+                &label_refs,
+                app.settings.max_label_pills,
+                pill_left,
+                pill_right,
+                rect.top() + layout.height - 10.0,
+            );
+        }
     }
     let card = (widgets::row_card(response.rect), theme::RADIUS + 2);
     spring_load(app, ui, &chat.id, response.rect, card);
@@ -2321,6 +2760,7 @@ struct RowHead<'a> {
     /// A community chat's badge at the name line's end: the community's
     /// name, or Announcements, and its colour.
     community: Option<(&'a str, egui::Color32)>,
+    mark: Option<(Icon, &'a str)>,
     muted: bool,
     pinned: bool,
 }
@@ -2368,19 +2808,20 @@ fn paint_row_head(
     rect: Rect,
     head: &RowHead<'_>,
 ) -> RowLine {
+    let layout = row_layout(palette);
     if head.selected {
         widgets::row_highlight(ui, palette, rect, palette.surface_active);
     } else if head.hovered {
         widgets::row_highlight(ui, palette, rect, palette.surface_hover);
     }
-    let avatar_rect = row_avatar(rect);
+    let avatar_rect = row_avatar(ui, rect, palette);
     widgets::paint_avatar(ui, palette, avatar_rect, head.title, head.id, head.picture);
     if head.disappearing {
         widgets::paint_disappearing_badge(ui, palette, avatar_rect);
     }
 
-    let left = rect.left() + row_layout::TEXT_LEFT;
-    let right = rect.right() - row_layout::RIGHT_INSET;
+    let left = crate::rtl::ahead(ui, crate::rtl::start_edge(ui, rect), layout.text_left);
+    let right = crate::rtl::behind(ui, crate::rtl::end_edge(ui, rect), layout.right_inset);
     let unread = head.unread;
     let muted = head.muted;
     let stamp_color = if unread && !muted {
@@ -2393,23 +2834,23 @@ fn paint_row_head(
     } else {
         String::new()
     };
-    let stamp_galley = ui.painter().bidi_layout_no_wrap(
-        stamp,
-        theme::regular(row_layout::STAMP_SIZE),
-        stamp_color,
-    );
-    let name_top = rect.top() + row_layout::NAME_TOP;
+    let stamp_galley =
+        ui.painter()
+            .bidi_layout_no_wrap(stamp, theme::regular(layout.stamp_size), stamp_color);
+    let name_top = rect.top() + layout.name_top;
+    let stamp_width = stamp_galley.size().x;
+    let stamp_x = crate::rtl::text_at_end(ui, right, stamp_width);
     ui.painter().galley(
-        pos2(right - stamp_galley.size().x, name_top + 1.0),
+        pos2(stamp_x, name_top + 1.0),
         stamp_galley.clone(),
         stamp_color,
     );
     let name_font = if unread {
-        theme::semibold(row_layout::NAME_SIZE)
+        theme::semibold(layout.name_size)
     } else {
-        theme::medium(row_layout::NAME_SIZE)
+        theme::medium(layout.name_size)
     };
-    let mut name_right = right - stamp_galley.size().x - 8.0;
+    let mut name_end = crate::rtl::behind(ui, right, stamp_width + 8.0);
     // A community's chat says which community, or Announcements, on a small
     // badge at the name line's end, so the row keeps its height.
     if let Some((badge, color)) = head.community {
@@ -2424,44 +2865,83 @@ fn paint_row_head(
             palette,
             badge,
             color,
-            (name_right - left) * 0.5,
-            name_right,
+            crate::rtl::room(ui, left, name_end) * 0.5,
+            name_end,
             name_top + line_height / 2.0,
         );
         if width > 0.0 {
-            name_right -= width + 6.0;
+            name_end = crate::rtl::behind(ui, name_end, width + 6.0);
         }
     }
-    let name_width = (name_right - left).max(0.0);
+    let mut name_start = left;
+    if let Some((icon, label)) = head.mark {
+        let icon_rect = Rect::from_min_size(
+            pos2(
+                crate::rtl::text_left(ui, name_start, COMMUNITY_MARK),
+                name_top + 2.0,
+            ),
+            Vec2::splat(COMMUNITY_MARK),
+        );
+        theme::paint_icon(ui, icon, icon_rect, COMMUNITY_MARK, palette.dim);
+        ui.interact(
+            icon_rect,
+            ui.scope_id().with(("community", head.id)),
+            Sense::hover(),
+        )
+        .bidi_hover_text(label);
+        name_start = crate::rtl::ahead(ui, name_start, COMMUNITY_MARK + 5.0);
+    }
+    let name_width = crate::rtl::room(ui, name_start, name_end);
     let name = widgets::line(ui, head.title, name_font, palette.text, name_width, 1);
-    name.paint(ui, pos2(left, name_top), palette.text);
+    name.paint(
+        ui,
+        pos2(
+            crate::rtl::text_left(ui, name_start, name.size().x),
+            name_top,
+        ),
+        palette.text,
+    );
 
     // Leave room for badges beside the latest-message preview. The last one
     // ends where the time above it does.
-    use row_layout::BADGE_GAP;
     let mut badge_right = right;
-    let line_y = rect.top() + row_layout::LINE_TOP;
-    let badge_y = line_y + 8.0;
+    let line_y = rect.top() + layout.line_top;
     if unread {
         let width = widgets::unread_indicator_right(
             ui,
             palette,
-            pos2(badge_right, badge_y),
+            pos2(crate::rtl::behind(ui, badge_right, 10.0), line_y + 8.0),
             head.count,
             head.marked_unread,
             muted,
         );
-        badge_right -= width + BADGE_GAP;
+        badge_right = crate::rtl::behind(ui, badge_right, width + BADGE_GAP);
     }
     if head.mention {
-        let width = widgets::mention_badge(ui, palette, pos2(badge_right - 10.0, badge_y));
-        badge_right -= width + BADGE_GAP;
+        let width = widgets::mention_badge(
+            ui,
+            palette,
+            pos2(crate::rtl::behind(ui, badge_right, 10.0), line_y + 8.0),
+        );
+        badge_right = crate::rtl::behind(ui, badge_right, width + BADGE_GAP);
     }
     if muted {
-        badge_right = row_mark(ui, palette, Icon::VolumeX, 15.0, pos2(badge_right, badge_y));
+        let icon_rect = Rect::from_center_size(
+            pos2(crate::rtl::behind(ui, badge_right, 8.0), line_y + 8.0),
+            Vec2::splat(15.0),
+        );
+        Icon::VolumeX
+            .image(palette.dim, 15.0)
+            .paint_at(ui, icon_rect);
+        badge_right = crate::rtl::behind(ui, badge_right, 20.0);
     }
     if head.pinned {
-        badge_right = pin_mark(ui, palette, pos2(badge_right, badge_y));
+        let icon_rect = Rect::from_center_size(
+            pos2(crate::rtl::behind(ui, badge_right, 8.0), line_y + 8.0),
+            Vec2::splat(14.0),
+        );
+        Icon::Pin.image(palette.dim, 14.0).paint_at(ui, icon_rect);
+        badge_right = crate::rtl::behind(ui, badge_right, 20.0);
     }
     let preview_color = if unread && !muted {
         palette.secondary
@@ -2481,7 +2961,7 @@ fn paint_row_head(
 fn row_mark(ui: &egui::Ui, palette: &Palette, icon: Icon, size: f32, at: egui::Pos2) -> f32 {
     let rect = Rect::from_center_size(at - vec2(size / 2.0, 0.0), Vec2::splat(size));
     icon.image(palette.dim, size).paint_at(ui, rect);
-    at.x - size - row_layout::BADGE_GAP
+    at.x - size - BADGE_GAP
 }
 
 /// The pin on a pinned chat's row, and on a pinned community's: a
@@ -2491,36 +2971,74 @@ pub(super) fn pin_mark(ui: &egui::Ui, palette: &Palette, at: egui::Pos2) -> f32 
 }
 
 /// A chat row's avatar, centred in the row's height.
-fn row_avatar(rect: Rect) -> Rect {
+fn row_avatar(ui: &egui::Ui, rect: Rect, palette: &Palette) -> Rect {
+    let layout = row_layout(palette);
     Rect::from_center_size(
-        pos2(rect.left() + row_layout::AVATAR_CENTER, rect.center().y),
-        Vec2::splat(row_layout::AVATAR),
+        pos2(
+            crate::rtl::ahead(ui, crate::rtl::start_edge(ui, rect), layout.avatar_center),
+            rect.center().y,
+        ),
+        Vec2::splat(layout.avatar),
     )
 }
 
 /// The narrowest the chat list's context menu draws.
 const MENU_MIN_WIDTH: f32 = 190.0;
 
-/// Where a chat row puts its parts, from the row's left and top edges. Other
-/// lists beside the rail (Updates) lay their rows out the same way, so their
-/// avatars and lines sit where the chats' do.
-pub(crate) mod row_layout {
-    /// The avatar's side, and its centre's distance from the row's left.
-    pub const AVATAR: f32 = 48.0;
-    pub const AVATAR_CENTER: f32 = 38.0;
-    /// Where the name and the line under it start.
-    pub const TEXT_LEFT: f32 = 76.0;
-    /// The room right of the time and the badges.
-    pub const RIGHT_INSET: f32 = 14.0;
-    /// The room between two badges, and between the last one and the line.
-    pub const BADGE_GAP: f32 = 6.0;
-    /// The top of the name, and of the line under it.
-    pub const NAME_TOP: f32 = 14.0;
-    pub const LINE_TOP: f32 = 38.0;
-    /// The name's and the line's sizes, and the time's.
-    pub const NAME_SIZE: f32 = 14.5;
-    pub const LINE_SIZE: f32 = 13.0;
-    pub const STAMP_SIZE: f32 = 11.5;
+/// The room between two badges, and between the last one and the line.
+pub(crate) const BADGE_GAP: f32 = 6.0;
+
+/// Shared by the chat list, Communities and Updates. Only AMOLED uses the roomier rows.
+pub(crate) struct RowMetrics {
+    pub height: f32,
+    pub avatar: f32,
+    pub avatar_center: f32,
+    pub text_left: f32,
+    pub right_inset: f32,
+    pub name_top: f32,
+    pub line_top: f32,
+    pub name_size: f32,
+    pub line_size: f32,
+    pub stamp_size: f32,
+    preview_size: f32,
+    tick: f32,
+    line_center: f32,
+}
+
+pub(crate) fn row_layout(palette: &Palette) -> &'static RowMetrics {
+    if palette.borderless {
+        &RowMetrics {
+            height: 82.0,
+            avatar: 56.0,
+            avatar_center: 48.0,
+            text_left: 92.0,
+            right_inset: 22.0,
+            name_top: 17.0,
+            line_top: 44.0,
+            name_size: 16.5,
+            line_size: 14.0,
+            stamp_size: 12.0,
+            preview_size: 15.0,
+            tick: 18.0,
+            line_center: 11.0,
+        }
+    } else {
+        &RowMetrics {
+            height: theme::ROW_HEIGHT,
+            avatar: 48.0,
+            avatar_center: 38.0,
+            text_left: 76.0,
+            right_inset: 14.0,
+            name_top: 14.0,
+            line_top: 38.0,
+            name_size: 14.5,
+            line_size: 13.0,
+            stamp_size: 11.5,
+            preview_size: 13.0,
+            tick: 16.0,
+            line_center: 8.0,
+        }
+    }
 }
 
 /// The widest a chat row's full-message tooltip grows before it wraps.
@@ -3061,13 +3579,19 @@ fn sound_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
     let default_label = crate::i18n::gettext(locale, "Default");
     let system_label = crate::i18n::gettext(locale, "System sound");
     let none_label = crate::i18n::gettext(locale, "No sound");
-    let sounds: [(Option<NotificationSound>, std::borrow::Cow<'static, str>); 5] = [
+    let mut sounds: Vec<(Option<NotificationSound>, std::borrow::Cow<'static, str>)> = vec![
         (None, default_label),
         (Some(NotificationSound::Receive), "Pidgin".into()),
         (Some(NotificationSound::Alert), "Pidgin alert".into()),
+    ];
+    sounds.extend(
+        crate::notification_tones::Tone::ALL
+            .map(|tone| (Some(NotificationSound::Tone(tone)), tone.said(locale))),
+    );
+    sounds.extend([
         (Some(NotificationSound::System), system_label),
         (Some(NotificationSound::None), none_label),
-    ];
+    ]);
     let custom = match &current {
         Some(NotificationSound::Custom(path)) => Some(path.file_name().map_or_else(
             || crate::i18n::gettext(locale, "Custom").into_owned(),
@@ -3155,6 +3679,27 @@ fn voice_speed_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Cha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_only_suggests_groups_still_shared_and_unlocked() {
+        let (_directory, mut app, ids, _ctx) = rail_app(2);
+        app.me = Some(ids[0].clone());
+        for i in 0..4 {
+            let mut group = Chat::new(format!("{i}@g.us"), format!("Group {i}"));
+            group.participants = ids.clone();
+            match i {
+                1 => group.locked = true,
+                2 => group.left = true,
+                3 => group.participants = vec![ids[1].clone()],
+                _ => {}
+            }
+            app.chats.push(group);
+        }
+        let found = shared_groups(&app, "chat 001", &[1], &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(app.chats[found[0]].id, "0@g.us");
+        assert!(shared_groups(&app, "chat 001", &[1, found[0]], &[]).is_empty());
+    }
 
     /// The list's title is asked for by itself, in the reader's language: a
     /// name chosen first and translated after is one the template never
@@ -3320,6 +3865,31 @@ mod tests {
     use crate::paths::AppDirs;
     use crate::settings::Settings;
 
+    /// A community group's mark names its community, unless the community
+    /// is a locked chat whose folder is closed.
+    #[test]
+    fn the_community_mark_keeps_a_locked_community_unnamed() {
+        use crate::model::Community;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
+        let parent = "120363000000000002@g.us";
+        let mut group = Chat::new("120363000000000001@g.us".into(), "Builders".into());
+        group.community = Some(Community::Group(parent.into()));
+        let mut community = Chat::new(parent.into(), "Makers".into());
+        community.group_subject_known = true;
+        app.chats.push(community);
+        let label = |app: &App, group: &Chat| community_mark(app, group).map(|(_, label)| label);
+        assert_eq!(
+            label(&app, &group).as_deref(),
+            Some("Group in the Makers community")
+        );
+        app.chat_mut(parent).unwrap().locked = true;
+        assert_eq!(label(&app, &group).as_deref(), Some("Group in a community"));
+        group.community = Some(Community::None);
+        assert_eq!(label(&app, &group), None);
+    }
+
     #[test]
     fn chat_context_menu_stays_compact_in_wide_windows() {
         for width in [360.0, 1180.0, 2000.0] {
@@ -3340,7 +3910,7 @@ mod tests {
                         events,
                         ..Default::default()
                     },
-                    |ui| response = Some(row(&mut app, ui, &chat)),
+                    |ui| response = Some(row(&mut app, ui, &chat, true)),
                 );
                 output.textures_delta.clear();
                 response.unwrap()
@@ -3384,7 +3954,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| response = Some(row(app, ui, chat)),
+                |ui| response = Some(row(app, ui, chat, true)),
             );
             output.textures_delta.clear();
             (response.unwrap(), output.shapes)
@@ -3453,7 +4023,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| response = Some(row(app, ui, &chat)),
+                |ui| response = Some(row(app, ui, &chat, true)),
             );
             output.textures_delta.clear();
             response.unwrap()
@@ -3801,6 +4371,7 @@ mod tests {
                 name: format!("Label {index}"),
                 color_hex: "#25d366".into(),
                 created_at: 0,
+                synced: false,
             })
             .collect();
         let ctx = egui::Context::default();
@@ -3891,6 +4462,171 @@ mod tests {
             "a vertical wheel left the filter chips at {before}, now {}",
             all(&ctx).left()
         );
+    }
+
+    #[test]
+    fn chip_row_scroll_buttons_step_horizontally_without_triggering_chips() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
+        app.labels = (0..8)
+            .map(|index| crate::model::Label {
+                id: index.to_string(),
+                name: format!("Label {index}"),
+                color_hex: "#25d366".into(),
+                created_at: 0,
+                synced: false,
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+
+        let click = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let frame = |app: &mut App, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(220.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    crate::ui::focus::begin(ui.ctx(), true);
+                    filter_chips(app, ui);
+                    crate::ui::focus::finish(ui.ctx(), true);
+                },
+            );
+            output.textures_delta.clear();
+        };
+
+        frame(&mut app, vec![]);
+        let before = ctx
+            .data(|data| data.get_temp::<Rect>(filter_chip_id(ChatFilter::All)))
+            .expect("filter chips drawn")
+            .left();
+        assert!(
+            ctx.data(|data| {
+                data.get_temp::<Option<Rect>>(widgets::chip_scroll_left_id("chat-filters"))
+                    .flatten()
+            })
+            .is_none(),
+            "left scroll button stays hidden at start"
+        );
+        let right_btn = ctx
+            .data(|data| {
+                data.get_temp::<Option<Rect>>(widgets::chip_scroll_right_id("chat-filters"))
+                    .flatten()
+            })
+            .expect("right scroll button appears on overflow");
+        let label_btn = ctx
+            .data(|data| {
+                data.get_temp::<Option<Rect>>(widgets::chip_scroll_right_id("label-chips"))
+            })
+            .flatten()
+            .expect("label row also shows right scroll button on overflow");
+        for (button, chip) in [
+            (right_btn, filter_chip_id(ChatFilter::All)),
+            (label_btn, super::labels::chip_id("0")),
+        ] {
+            let row = ctx.data(|data| data.get_temp::<Rect>(chip)).unwrap();
+            assert!(
+                row.y_range().contains(button.center().y),
+                "{button:?} outside {row:?}"
+            );
+        }
+
+        // Tab uses the same visible controls as the pointer, in row order.
+        let control = |stop| crate::ui::focus::control(&ctx, stop);
+        assert_eq!(control(Stop::FilterScrollLeft), None);
+        assert_eq!(
+            control(Stop::FilterScrollRight),
+            Some(widgets::chip_scroll_right_id("chat-filters"))
+        );
+        assert_eq!(
+            control(Stop::LabelScrollRight),
+            Some(widgets::chip_scroll_right_id("label-chips"))
+        );
+
+        // Hover then click right button: scrolls right without clicking an underlying chip.
+        frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(right_btn.center())],
+        );
+        frame(&mut app, click(right_btn.center()));
+        assert!(
+            app.actions.is_empty(),
+            "clicking the scroll button must not click a chip underneath: {:?}",
+            app.actions
+        );
+        frame(&mut app, vec![]);
+        let after_right = ctx
+            .data(|data| data.get_temp::<Rect>(filter_chip_id(ChatFilter::All)))
+            .expect("filter chips drawn")
+            .left();
+        assert!(
+            after_right < before - 10.0,
+            "right button should scroll chips left (before={before}, after={after_right})"
+        );
+        let left_btn = ctx
+            .data(|data| {
+                data.get_temp::<Option<Rect>>(widgets::chip_scroll_left_id("chat-filters"))
+                    .flatten()
+            })
+            .expect("left scroll button appears once scrolled");
+
+        // Click left button: returns back to start and hides left button again.
+        frame(&mut app, vec![egui::Event::PointerMoved(left_btn.center())]);
+        frame(&mut app, click(left_btn.center()));
+        frame(&mut app, vec![]);
+        let after_left = ctx
+            .data(|data| data.get_temp::<Rect>(filter_chip_id(ChatFilter::All)))
+            .expect("filter chips drawn")
+            .left();
+        assert!(
+            (after_left - before).abs() < 1.0,
+            "left button should scroll back to start (before={before}, after={after_left})"
+        );
+        assert!(
+            ctx.data(|data| {
+                data.get_temp::<Option<Rect>>(widgets::chip_scroll_left_id("chat-filters"))
+                    .flatten()
+            })
+            .is_none(),
+            "left scroll button hides again at start"
+        );
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let control_id = control(Stop::Channels).expect("last filter");
+        ctx.memory_mut(|memory| memory.request_focus(control_id));
+        frame(&mut app, vec![key(egui::Key::Tab, true)]);
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            control(Stop::FilterScrollRight)
+        );
+        frame(&mut app, vec![key(egui::Key::Enter, true)]);
+        frame(&mut app, vec![key(egui::Key::Enter, false)]);
+        assert!(control(Stop::FilterScrollLeft).is_some());
+        assert!(app.actions.is_empty());
     }
 
     /// An app with `count` chats, newest first, and a context to draw it in.
@@ -4131,35 +4867,6 @@ mod tests {
         assert!(center.y - 10.0 >= rail.top(), "the badge fits its cell");
     }
 
-    /// Frame cost of the chat list search over a busy account with more
-    /// unsaved numbers than `util::phone` caches.
-    #[test]
-    #[ignore = "benchmark"]
-    fn search_results_frame_cost_with_unsaved_numbers() {
-        let (_directory, mut app, _ids, ctx) = rail_app(1500);
-        for index in 0..5000 {
-            app.chats.push(Chat::new(
-                format!("55119{index:08}@s.whatsapp.net"),
-                String::new(),
-            ));
-        }
-        app.search = "a".into();
-        let mut times = Vec::new();
-        for _ in 0..10 {
-            let start = std::time::Instant::now();
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 800.0))),
-                    ..Default::default()
-                },
-                |ui| list(&mut app, ui),
-            );
-            output.textures_delta.clear();
-            times.push(start.elapsed());
-        }
-        eprintln!("search list frames: {times:?}");
-    }
-
     #[test]
     fn preview_kind_and_text_cover_calls_and_media() {
         use crate::i18n::Locale;
@@ -4331,5 +5038,162 @@ mod tests {
                 "{summary}: preview text in danger colour"
             );
         }
+    }
+
+    #[test]
+    fn mixed_height_chat_list_scrolls_to_reveal_offscreen_labeled_row() {
+        let (_directory, mut app, _ids, ctx) = rail_app(0);
+        app.labels = vec![crate::model::Label {
+            id: "label-work".into(),
+            name: "Work".into(),
+            color_hex: "#3b82f6".into(),
+            created_at: 1,
+            synced: false,
+        }];
+        let mut expected_total = 0.0;
+        for index in 0..16 {
+            let mut chat = Chat::new(
+                format!("1555000{index:04}@s.whatsapp.net"),
+                format!("Chat {index:02}"),
+            );
+            // Newer timestamps first so chat 0 is at the top and chat 15 at the bottom.
+            chat.last_activity = 1_000 - index as i64;
+            if index % 2 == 0 {
+                chat.labels = vec!["label-work".into()];
+                expected_total += theme::ROW_HEIGHT + labels::CARD_PILL_ROW_EXTRA;
+            } else {
+                expected_total += theme::ROW_HEIGHT;
+            }
+            app.chats.push(chat);
+        }
+        let target = app.chats[14].id.clone(); // labeled row well below a 360px viewport
+        assert!(labels::has_chat_labels(&app, &app.chats[14]));
+        assert!(!labels::has_chat_labels(&app, &app.chats[13]));
+
+        let draw = |app: &mut App| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 360.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    show(app, ui);
+                },
+            );
+            output.textures_delta.clear();
+        };
+        draw(&mut app);
+        draw(&mut app);
+
+        let content_height = ctx
+            .data(|data| data.get_temp::<f32>(list_offset_id().with("content_height")))
+            .expect("content height recorded");
+        assert!(
+            (content_height - expected_total).abs() < 1.0,
+            "total scroll extent {content_height} should match mixed row heights {expected_total}"
+        );
+        assert!(
+            ctx.data(|data| data.get_temp::<Rect>(chat_row_id(&target)))
+                .is_none(),
+            "deep off-screen labeled row starts virtualized out"
+        );
+
+        app.scroll_chat_into_view = Some(target.clone());
+        draw(&mut app);
+        draw(&mut app);
+
+        let inner_rect = ctx
+            .data(|data| data.get_temp::<Rect>(list_offset_id().with("inner_rect")))
+            .expect("list viewport recorded");
+        let offset = ctx
+            .data(|data| data.get_temp::<f32>(list_offset_id()))
+            .expect("scroll offset recorded");
+        let revealed = ctx
+            .data(|data| data.get_temp::<Rect>(chat_row_id(&target)))
+            .expect("target labeled row is drawn after scrolling into view");
+        assert!(offset > 0.0, "list scrolled down to reveal target row");
+        assert_eq!(
+            revealed.height(),
+            theme::ROW_HEIGHT + labels::CARD_PILL_ROW_EXTRA
+        );
+        assert!(
+            revealed.top() >= inner_rect.top() - 1.0
+                && revealed.bottom() <= inner_rect.bottom() + 1.0,
+            "revealed row {revealed:?} must lie within viewport {inner_rect:?}"
+        );
+    }
+
+    /// A name stops before its timestamp in both directions: the timestamp is
+    /// pinned to the reading end, so the name takes the room before its near
+    /// edge, not the row's whole reading width. Long Arabic and English chat
+    /// titles covered their stamps before this.
+    #[test]
+    fn a_long_name_stops_before_its_timestamp() {
+        for rtl in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 80.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    crate::rtl::set(ui.ctx(), rtl);
+                    // Reading start and end, whichever side they are on.
+                    let (left, right) = if rtl { (300.0, 40.0) } else { (40.0, 300.0) };
+                    let available = crate::rtl::room(ui, left, right) - 8.0;
+                    let stamp_width = 48.0;
+                    let name_width =
+                        crate::rtl::name_width_before_stamp(ui, left, right, stamp_width);
+                    assert!(
+                        (name_width - (available - stamp_width)).abs() < 0.5,
+                        "rtl {rtl}: the stamp takes its own width, {name_width} of {available}"
+                    );
+                    let name = widgets::line(
+                        ui,
+                        "A long chat title that would run under the timestamp",
+                        theme::medium(14.5),
+                        egui::Color32::WHITE,
+                        name_width,
+                        1,
+                    );
+                    assert!(
+                        name.size().x < available - stamp_width + 1.0,
+                        "rtl {rtl}: the galley is {} wide, not {available}",
+                        name.size().x
+                    );
+                },
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    /// Frame cost of the chat list search over a busy account with more
+    /// unsaved numbers than `util::phone` caches.
+    #[test]
+    #[ignore = "benchmark"]
+    fn search_results_frame_cost_with_unsaved_numbers() {
+        let (_directory, mut app, _ids, ctx) = rail_app(1500);
+        for index in 0..5000 {
+            app.chats.push(Chat::new(
+                format!("55119{index:08}@s.whatsapp.net"),
+                String::new(),
+            ));
+        }
+        app.search = "a".into();
+        let mut times = Vec::new();
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 800.0))),
+                    ..Default::default()
+                },
+                |ui| list(&mut app, ui),
+            );
+            output.textures_delta.clear();
+            times.push(start.elapsed());
+        }
+        eprintln!("search list frames: {times:?}");
     }
 }

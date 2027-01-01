@@ -30,6 +30,8 @@ pub struct Account {
     pub settings: AccountSettings,
     pub(crate) settings_dirty: bool,
     pub backend: Backend,
+    /// Resolve clicks on desktop notifications issued before a merge.
+    pub(crate) merged_chats: HashMap<ChatId, ChatId>,
     pub link: LinkStatus,
     /// Its number was unlinked and its chats are gone, until one is linked
     /// again. A link that cannot start meanwhile does not change that.
@@ -44,16 +46,21 @@ pub struct Account {
     pub me_about: Option<String>,
     /// The phone's "Disable link previews", for this account.
     pub link_previews_disabled: bool,
-    /// The warning on screen that this account's phone does not answer. Every
-    /// account shares one toast, taken back once none has it up.
-    pub phone_silent: Option<String>,
+    /// The warning as shown, so a later language change cannot strand its toast.
+    pub phone_silence_warning: Option<String>,
     pub chats: Vec<Chat>,
     pub contacts: HashMap<String, Contact>,
     pub conversations: HashMap<ChatId, Conversation>,
+    /// Counts ChatCleared and ChatRemoved events, even for closed chats.
+    pub history_generations: HashMap<ChatId, u64>,
     pub open_chat: Option<ChatId>,
+    /// Recently visited chat ids in this account, most recent first.
+    pub mru_chats: Vec<ChatId>,
     /// The background-history state last sent to this account's worker: the
     /// switch and the chat on screen.
     pub(crate) prefetch_sent: Option<(bool, Option<ChatId>)>,
+    /// The automatic-download switch last sent to this account's worker.
+    pub(crate) auto_download_sent: Option<bool>,
     pub scroll_chat_into_view: Option<ChatId>,
     pub drafts: HashMap<ChatId, String>,
     /// Chats whose stored draft this session has taken over or replaced. The
@@ -82,8 +89,10 @@ pub struct Account {
     pub(crate) draft_mentions: HashMap<ChatId, Vec<ComposerMention>>,
     /// A voice message the worker refused, kept with its chat so it can be
     /// sent again from that chat or discarded.
+    pub(crate) unsent_once: bool,
     pub(crate) unsent_voice: Option<(ChatId, Vec<f32>)>,
     pub search: String,
+    pub search_kind: crate::model::SearchKind,
     pub search_selected: Option<ChatId>,
     pub search_hits: Vec<Message>,
     /// When the text last typed into the chat list's search is scanned for.
@@ -106,7 +115,7 @@ pub struct Account {
     /// When each picture was last revalidated, by id and size, so opening a
     /// chat again within `AVATAR_REVALIDATE` does not ask WhatsApp again.
     pub(crate) avatar_revalidations: HashMap<(String, bool), Instant>,
-    pub(crate) played_told: HashSet<String>,
+    pub(crate) played_told: HashSet<(String, String)>,
     /// How far each downloading attachment has got, by chat and message, as
     /// the worker last said.
     pub download_progress: HashMap<ChatId, HashMap<String, u8>>,
@@ -119,6 +128,8 @@ pub struct Account {
     pub stickers_pending: bool,
     pub sticker_import_pending: bool,
     pub sticker_link: String,
+    pub calendar_draft: crate::model::CalendarDraft,
+    pub calendar_sending: std::collections::HashSet<(ChatId, String)>,
     pub poll_draft: PollDraft,
     /// What the location dialog has to read, cleared when it opens.
     pub location_draft: String,
@@ -163,6 +174,7 @@ pub struct Account {
     pub blocklist: crate::blocking::Blocklist,
     pub interactive_sending: HashSet<(ChatId, String)>,
     pub group_saving: HashSet<ChatId>,
+    pub member_tag_saving: HashSet<ChatId>,
     /// Chats whose disappearing-timer change is on its way to WhatsApp. The
     /// control stays disabled and the old timer stays visible until it lands.
     pub timer_saving: HashSet<ChatId>,
@@ -185,6 +197,8 @@ pub struct Account {
     /// The status updates the Updates page lists, newest first, once read.
     pub statuses: Vec<StatusUpdate>,
     pub statuses_loaded: bool,
+    pub muted_posters: HashSet<ChatId>,
+    pub show_muted_statuses: bool,
     /// The poster whose statuses the viewer shows, and where in them it is.
     pub status_viewer: Option<ChatId>,
     pub status_index: usize,
@@ -206,8 +220,30 @@ pub struct Account {
     pub status_attempt: u64,
     /// The picture pick asking now: only its answer fills the draft.
     pub status_pick_token: u64,
+    /// Whether the status privacy page shows over the composer.
+    pub status_privacy_open: bool,
+    /// Who sees our status updates, once read: `None` inside while the
+    /// phone has not synced it here.
+    pub status_audience: Option<Option<crate::model::StatusAudience>>,
+    /// The privacy page's choice while it is edited.
+    pub status_audience_draft: Option<crate::model::StatusAudience>,
+    /// Whether the privacy page's choice is being saved.
+    pub status_audience_saving: bool,
+    /// What the privacy page's search field holds.
+    pub status_audience_search: String,
+    /// The statuses liked here, so the heart shows what was sent.
+    pub status_viewers: std::collections::HashMap<String, HashSet<String>>,
+    pub status_reply: (String, String),
+    pub status_liked: HashSet<String>,
+    /// The last like click's number.
+    pub status_like_attempt: u64,
+    /// The like click in flight per status, by attempt, with whether it was
+    /// liked before: an older answer changes nothing.
+    pub status_like_pending: HashMap<String, (u64, bool)>,
     /// Participating WhatsApp Communities and their linked subgroups.
     pub communities: Vec<crate::model::CommunityInfo>,
+    /// O(1) index mapping subgroup JID -> `(index in communities, is_default_sub_group)`.
+    pub community_subgroup_index: HashMap<ChatId, (usize, bool)>,
     /// Whether a community refresh is currently in flight.
     pub communities_loading: bool,
     /// The community currently selected in the Communities tab.
@@ -216,6 +252,154 @@ pub struct Account {
     pub communities_search: String,
     /// Subgroups whose join request is currently in flight.
     pub joining_subgroups: HashSet<ChatId>,
+    /// Community subgroup unlinks currently awaiting WhatsApp's reply.
+    pub unlinking_subgroups: HashSet<ChatId>,
+    /// Transient modal state for creating/managing communities and listing members.
+    pub community_ui: CommunityUiState,
+}
+
+/// Modal form and member-list state for WhatsApp Community management.
+#[derive(Debug)]
+pub struct CommunityUiState {
+    pub create_name: String,
+    pub create_description: String,
+    pub create_general: bool,
+    pub link_search: String,
+    pub link_selected: HashSet<ChatId>,
+    pub subgroup_name: String,
+    pub subgroup_search: String,
+    pub subgroup_selected: HashSet<ChatId>,
+    pub unlink_remove_orphans: bool,
+    pub edit_name: String,
+    pub edit_description: String,
+    /// Snapshot of community name when EditCommunityInfo opened, for patch-only saves.
+    pub edit_orig_name: String,
+    /// Snapshot of community description when EditCommunityInfo opened, for patch-only saves.
+    pub edit_orig_description: String,
+    /// Newly created community ID held across stale snapshots until its first snapshot arrives.
+    pub pending_created_community: Option<ChatId>,
+    pub add_members_search: String,
+    pub add_members_selected: HashSet<ChatId>,
+    pub busy: bool,
+    pub request_seq: u64,
+    pub pending_request: Option<u64>,
+    pub pending_dialog: Option<crate::model::Dialog>,
+    pub error: Option<String>,
+    pub members_chat: Option<ChatId>,
+    pub members_loading: bool,
+    pub members_error: Option<String>,
+    pub members_search: String,
+    pub members: Vec<crate::model::CommunityMember>,
+    pub members_request: u64,
+}
+
+impl Default for CommunityUiState {
+    fn default() -> Self {
+        Self {
+            create_name: String::new(),
+            create_description: String::new(),
+            create_general: true,
+            link_search: String::new(),
+            link_selected: HashSet::new(),
+            subgroup_name: String::new(),
+            subgroup_search: String::new(),
+            subgroup_selected: HashSet::new(),
+            unlink_remove_orphans: false,
+            edit_name: String::new(),
+            edit_description: String::new(),
+            edit_orig_name: String::new(),
+            edit_orig_description: String::new(),
+            pending_created_community: None,
+            add_members_search: String::new(),
+            add_members_selected: HashSet::new(),
+            busy: false,
+            request_seq: 0,
+            pending_request: None,
+            pending_dialog: None,
+            error: None,
+            members_chat: None,
+            members_loading: false,
+            members_error: None,
+            members_search: String::new(),
+            members: Vec::new(),
+            members_request: 0,
+        }
+    }
+}
+
+impl CommunityUiState {
+    /// Allocates a monotonically increasing request ID for loading community members.
+    pub fn next_members_request(&mut self) -> u64 {
+        self.members_request = self.members_request.wrapping_add(1).max(1);
+        self.members_request
+    }
+
+    /// Allocates a monotonically increasing request ID for an in-flight community mutation.
+    pub fn start_request(&mut self, dialog: Option<crate::model::Dialog>) -> u64 {
+        self.request_seq = self.request_seq.wrapping_add(1).max(1);
+        self.busy = true;
+        self.pending_request = Some(self.request_seq);
+        self.pending_dialog = dialog;
+        self.error = None;
+        self.request_seq
+    }
+
+    /// Completes a request and returns whether the currently open `dialog` still
+    /// belongs to that exact request (so it may be closed and reset).
+    pub fn finish_request(
+        &mut self,
+        request: u64,
+        current_dialog: Option<&crate::model::Dialog>,
+    ) -> bool {
+        if self.pending_request != Some(request) {
+            return false;
+        }
+        self.busy = false;
+        self.pending_request = None;
+        let owns_dialog = self
+            .pending_dialog
+            .as_ref()
+            .is_some_and(|expected| current_dialog == Some(expected));
+        self.pending_dialog = None;
+        owns_dialog
+    }
+
+    /// Resets transient form inputs and errors when opening or closing modals.
+    /// Detaches any pending dialog ownership while keeping `busy` and `pending_request`
+    /// intact so an in-flight mutation cannot be duplicated or close a newly opened dialog.
+    pub fn reset_forms(&mut self) {
+        self.create_name.clear();
+        self.create_description.clear();
+        self.create_general = true;
+        self.link_search.clear();
+        self.link_selected.clear();
+        self.subgroup_name.clear();
+        self.subgroup_search.clear();
+        self.subgroup_selected.clear();
+        self.unlink_remove_orphans = false;
+        self.edit_name.clear();
+        self.edit_description.clear();
+        self.edit_orig_name.clear();
+        self.edit_orig_description.clear();
+        self.add_members_search.clear();
+        self.add_members_selected.clear();
+        self.pending_dialog = None;
+        self.error = None;
+    }
+
+    /// Clears all community modal state and in-flight guards on logout or account reset.
+    pub fn clear_all(&mut self) {
+        self.reset_forms();
+        self.busy = false;
+        self.pending_request = None;
+        self.pending_dialog = None;
+        self.pending_created_community = None;
+        self.members_chat = None;
+        self.members_loading = false;
+        self.members_error = None;
+        self.members_search.clear();
+        self.members.clear();
+    }
 }
 
 /// A status draft as the composer holds it.
@@ -228,6 +412,178 @@ pub struct StatusDraft {
 }
 
 impl Account {
+    /// Follows merged privacy-id aliases to the canonical chat id.
+    pub(crate) fn canonical_chat(&self, chat: &str) -> ChatId {
+        let mut current = chat;
+        for _ in 0..self.merged_chats.len() {
+            match self.merged_chats.get(current) {
+                Some(next) if next != current => current = next.as_str(),
+                _ => break,
+            }
+        }
+        current.to_owned()
+    }
+
+    /// Keep this account's open chat and unsent work with a late identity mapping.
+    pub fn merge_chat_state(
+        &mut self,
+        from: &str,
+        to: &str,
+        retention: &crate::backend::MergeRetention,
+    ) {
+        if from == to {
+            return;
+        }
+        for alias in self.merged_chats.values_mut() {
+            if alias == from {
+                *alias = to.to_owned();
+            }
+        }
+        self.merged_chats.insert(from.to_owned(), to.to_owned());
+        self.contacts.remove(from);
+        self.avatar_revalidations.retain(|(id, _), _| id != from);
+        self.avatars.remove(from);
+        self.avatars_full.remove(from);
+        self.avatar_requests.remove(from);
+        self.avatar_full_requests.remove(from);
+        self.chats.retain(|chat| chat.id != from);
+        if let Some(conversation) = self.conversations.remove(from) {
+            self.conversations.entry(to.to_owned()).or_default().absorb(
+                conversation,
+                from,
+                to,
+                retention,
+            );
+        }
+        if self.open_chat.as_deref() == Some(from) {
+            self.open_chat = Some(to.to_owned());
+        }
+        for upload in &mut self.uploads {
+            if upload.chat == from {
+                upload.chat = to.to_owned();
+            }
+        }
+        if self.scroll_chat_into_view.as_deref() == Some(from) {
+            self.scroll_chat_into_view = Some(to.to_owned());
+        }
+        if self.search_selected.as_deref() == Some(from) {
+            self.search_selected = Some(to.to_owned());
+        }
+        // A draft already stored for the phone-number chat wins: text the
+        // reader has on screen lives in the composer, not in either map.
+        if self.settled_drafts.get_mut().remove(from) {
+            self.settled_drafts.get_mut().insert(to.to_owned());
+        }
+        let mentions = self.draft_mentions.remove(from);
+        if let Some(draft) = self.drafts.remove(from)
+            && !self.drafts.contains_key(to)
+        {
+            self.drafts.insert(to.to_owned(), draft);
+            if let Some(mentions) = mentions {
+                self.draft_mentions.insert(to.to_owned(), mentions);
+            }
+        }
+        if let Some(mut attachments) = self.attachment_drafts.remove(from) {
+            attachments.rename_chat(from, to);
+            match self.attachment_drafts.get_mut(to) {
+                Some(existing) => existing.merge(attachments),
+                None => {
+                    self.attachment_drafts.insert(to.to_owned(), attachments);
+                }
+            }
+        }
+        let moved_edits: Vec<_> = self
+            .unsent_edits
+            .iter()
+            .filter(|((chat, _), _)| chat == from)
+            .map(|((_, message), _)| message.clone())
+            .collect();
+        for message in moved_edits {
+            if let Some(text) = self
+                .unsent_edits
+                .remove(&(from.to_owned(), message.clone()))
+            {
+                self.unsent_edits
+                    .entry((to.to_owned(), message))
+                    .or_insert(text);
+            }
+        }
+        if let Some((chat, _)) = &mut self.unsent_voice
+            && chat == from
+        {
+            *chat = to.to_owned();
+        }
+        if let Some(presence) = self.presence.remove(from) {
+            self.presence.entry(to.to_owned()).or_insert(presence);
+        }
+        for message in &mut self.search_hits {
+            message.rename_chat(from, to);
+        }
+        dedupe_messages(&mut self.search_hits);
+        if let Some(stars) = self.stars.remove(from) {
+            self.stars.entry(to.to_owned()).or_default().extend(stars);
+        }
+        if let Some(pins) = self.pins.remove(from) {
+            self.pins.entry(to.to_owned()).or_default().extend(pins);
+        }
+        if let Some(rows) = self.chat_pins.remove(from) {
+            let known = self.chat_pins.entry(to.to_owned()).or_default();
+            for mut row in rows {
+                if row.chat == from {
+                    row.chat = to.to_owned();
+                }
+                match known.iter_mut().find(|known| known.id == row.id) {
+                    Some(existing) => *existing = row,
+                    None => known.push(row),
+                }
+            }
+        }
+        self.poll_voting = std::mem::take(&mut self.poll_voting)
+            .into_iter()
+            .map(|(chat, poll)| (if chat == from { to.to_owned() } else { chat }, poll))
+            .collect();
+        self.interactive_sending = std::mem::take(&mut self.interactive_sending)
+            .into_iter()
+            .map(|(chat, message)| (if chat == from { to.to_owned() } else { chat }, message))
+            .collect();
+
+        if let Some((chat, message)) = self.reply_when_loaded.take() {
+            self.reply_when_loaded =
+                Some((if chat == from { to.to_owned() } else { chat }, message));
+        }
+        if let Some((chat, message)) = self.picked_call.take() {
+            self.picked_call = Some((if chat == from { to.to_owned() } else { chat }, message));
+        }
+        for entry in &mut self.starred {
+            entry.message.rename_chat(from, to);
+        }
+        let mut seen = HashSet::new();
+        self.starred
+            .retain(|entry| seen.insert((entry.message.chat.clone(), entry.message.id.clone())));
+        for message in &mut self.call_log {
+            message.rename_chat(from, to);
+        }
+        dedupe_messages(&mut self.call_log);
+        self.call_log
+            .sort_by_key(|message| std::cmp::Reverse(message.timestamp));
+        if let Some(draft) = &mut self.new_group {
+            if draft.existing.remove(from) {
+                draft.existing.insert(to.to_owned());
+            }
+            for member in draft.members.iter_mut().chain(draft.adding.iter_mut()) {
+                if member == from {
+                    *member = to.to_owned();
+                }
+            }
+            let mut seen = HashSet::new();
+            draft.members.retain(|id| seen.insert(id.clone()));
+        }
+        if self.settings.last_chat.as_deref() == Some(from) {
+            self.settings.last_chat = Some(to.to_owned());
+            self.mark_settings_dirty();
+        }
+    }
+
     /// The composer's status draft as it is now.
     pub fn status_draft(&self) -> StatusDraft {
         StatusDraft {
@@ -268,6 +624,7 @@ impl Account {
             dirs,
             settings,
             settings_dirty: false,
+            merged_chats: HashMap::new(),
             backend,
             link: LinkStatus::Starting,
             emptied: false,
@@ -279,12 +636,15 @@ impl Account {
             me_name: None,
             me_about: None,
             link_previews_disabled: false,
-            phone_silent: None,
+            phone_silence_warning: None,
             chats: Vec::new(),
             contacts: HashMap::new(),
             conversations: HashMap::new(),
+            history_generations: HashMap::new(),
             open_chat,
+            mru_chats: Vec::new(),
             prefetch_sent: None,
+            auto_download_sent: None,
             scroll_chat_into_view: None,
             drafts: HashMap::new(),
             settled_drafts: RefCell::default(),
@@ -299,7 +659,9 @@ impl Account {
             attachment_drafts: HashMap::new(),
             unsent_edits: HashMap::new(),
             unsent_voice: None,
+            unsent_once: false,
             search: String::new(),
+            search_kind: Default::default(),
             search_selected: None,
             search_hits: Vec::new(),
             search_due: None,
@@ -323,6 +685,8 @@ impl Account {
             stickers_pending: false,
             sticker_import_pending: false,
             sticker_link: String::new(),
+            calendar_draft: Default::default(),
+            calendar_sending: Default::default(),
             poll_draft: Default::default(),
             location_draft: String::new(),
             poll_creating: false,
@@ -353,6 +717,7 @@ impl Account {
             blocklist: Default::default(),
             interactive_sending: HashSet::new(),
             group_saving: HashSet::new(),
+            member_tag_saving: HashSet::new(),
             timer_saving: HashSet::new(),
             reported_online: None,
             pin_limit: crate::backend::PINNED_CHATS,
@@ -365,6 +730,8 @@ impl Account {
             new_call_search: String::new(),
             statuses: Vec::new(),
             statuses_loaded: false,
+            muted_posters: HashSet::new(),
+            show_muted_statuses: false,
             status_viewer: None,
             status_index: 0,
             status_videos_asked: std::collections::HashSet::new(),
@@ -375,12 +742,25 @@ impl Account {
             status_caption: String::new(),
             status_posting: None,
             status_attempt: 0,
+            status_privacy_open: false,
+            status_audience: None,
+            status_audience_draft: None,
+            status_audience_saving: false,
+            status_audience_search: String::new(),
+            status_viewers: Default::default(),
+            status_reply: Default::default(),
+            status_liked: HashSet::new(),
+            status_like_attempt: 0,
+            status_like_pending: HashMap::new(),
             status_pick_token: 0,
             communities: Vec::new(),
+            community_subgroup_index: HashMap::new(),
             communities_loading: false,
             selected_community: None,
             communities_search: String::new(),
             joining_subgroups: HashSet::new(),
+            unlinking_subgroups: HashSet::new(),
+            community_ui: CommunityUiState::default(),
         }
     }
 
@@ -410,7 +790,12 @@ impl Account {
         // The worker's own words start in the interface's language, read the
         // same way the window reads it: no command can reach it that early.
         let locale = crate::i18n::resolve(legacy.interface_language);
-        let backend = Backend::spawn(dirs.clone(), locale, waker.clone());
+        let backend = Backend::spawn(
+            dirs.clone(),
+            locale,
+            legacy.sync_whatsapp_lists,
+            waker.clone(),
+        );
         Ok(Self::new(id, dirs, settings, backend))
     }
 
@@ -488,6 +873,21 @@ impl Account {
         None
     }
 
+    /// Returns or requests a cached full-size profile picture.
+    pub fn avatar_full(&mut self, id: &str) -> Option<PathBuf> {
+        if let Some(known) = self.avatars_full.get(id) {
+            return known.clone();
+        }
+        if self.avatar_full_requests.insert(id.to_owned()) {
+            self.backend.send(crate::backend::Command::FetchAvatar {
+                id: id.to_owned(),
+                full: true,
+                force: false,
+            });
+        }
+        None
+    }
+
     /// Asks WhatsApp for a chat's picture again when the remembered copy is
     /// old, so a picture changed on the phone shows without waiting out the
     /// cache. A forced lookup shows the cached picture first, and opening the
@@ -545,6 +945,11 @@ impl Account {
             log::warn!("could not save account settings: {error}");
         }
     }
+}
+
+fn dedupe_messages(messages: &mut Vec<Message>) {
+    let mut seen = HashSet::new();
+    messages.retain(|message| seen.insert((message.chat.clone(), message.id.clone())));
 }
 
 fn resolve_wallpaper_path(dirs: &AccountDirs, settings: &mut AccountSettings) {

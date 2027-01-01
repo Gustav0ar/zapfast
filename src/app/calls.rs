@@ -34,6 +34,8 @@ pub struct CallPerson {
     pub joined: bool,
     /// Whether their camera's picture is arriving.
     pub video: bool,
+    /// Whether they say they are sharing their screen.
+    pub screen: bool,
 }
 
 /// How long a call may stay placing with no word from its worker before the
@@ -142,6 +144,7 @@ impl App {
                 id,
                 joined: true,
                 video: false,
+                screen: false,
             })
         })
     }
@@ -165,6 +168,7 @@ impl App {
                     picture: app.avatar(&person.id),
                     joined: person.joined,
                     video: person.video,
+                    screen: person.screen,
                     id: person.id,
                 })
                 .collect()
@@ -230,6 +234,7 @@ impl App {
     pub(super) fn hide_private_call(&mut self) {
         if self.call_is_private() {
             self.call_surface_hidden = true;
+            self.call_pip = false;
             // No picture lingers for the strip to lift.
             self.drop_call_frames();
         }
@@ -333,7 +338,13 @@ impl App {
         if !update.remote_video || other_account {
             self.call_remote_frame = None;
         }
-        if !update.camera_on || other_account {
+        // Our screen is our picture while it is shared, though the camera reads as off; the last
+        // picture of one source is never shown as the other's.
+        let source_changed = self
+            .call
+            .as_ref()
+            .is_some_and(|call| call.sharing_screen != update.sharing_screen);
+        if !(update.camera_on || update.sharing_screen) || source_changed || other_account {
             self.call_local_frame = None;
         }
         // Likewise a member whose video stopped, or who left: their tile goes back to their photo.
@@ -356,6 +367,7 @@ impl App {
                 // take down or say farewell to.
                 self.call = None;
                 self.call_account = None;
+                self.call_pip = false;
                 return;
             }
             self.call_surface_until = Some(Instant::now() + CALL_FAREWELL);
@@ -366,8 +378,10 @@ impl App {
         } else {
             self.call_surface_until = None;
             // A call that has just begun takes the screen, unless its chat is
-            // locked: then it waits in the bar under the folder's name.
-            if !was_live {
+            // locked: then it waits in the bar under the folder's name. An
+            // incoming call replacing a detached call brings the ringing screen back.
+            if !was_live || ringing {
+                self.call_pip = false;
                 self.call_surface_hidden = self.call_is_private();
             }
         }
@@ -390,7 +404,10 @@ impl App {
         if cfg!(test) {
             return None;
         }
-        crate::proxy::for_whatsapp().map(|proxy| proxy.call_key())
+        crate::proxy::for_whatsapp()
+            .ok()
+            .flatten()
+            .map(|proxy| proxy.call_key())
     }
 
     /// A proxy that calls would bypass and the reader has not yet accepted.
@@ -735,6 +752,7 @@ impl App {
             self.call_surface_until = None;
             self.call = None;
             self.call_account = None;
+            self.call_pip = false;
             self.drop_call_frames();
         }
         if let Some(placed) = self.call_placed
@@ -813,6 +831,9 @@ impl App {
                 }
             }
             Action::SetCallCamera(on) => self.send_call_command(Command::SetCallCamera(on)),
+            Action::SetCallScreenShare(on) => {
+                self.send_call_command(Command::SetCallScreenShare(on));
+            }
             Action::SetCallCameraDevice(device) => {
                 self.send_call_command(Command::SetCallCameraDevice(device));
             }
@@ -879,6 +900,7 @@ impl App {
                     self.reaction_anchor = None;
                     self.call_device_menu_open = false;
                     ctx.request_repaint();
+                    self.call_pip = false;
                 } else if self.call_account.as_ref() == Some(&self.account().id) {
                     self.apply(Action::OpenLockedFolder, ctx);
                 }
@@ -888,6 +910,21 @@ impl App {
                 if self.call.is_some() {
                     let fullscreen = !self.call_fullscreen;
                     self.set_call_fullscreen(ctx, fullscreen);
+                }
+            }
+            Action::ToggleCallPip => {
+                if self.call.is_some() {
+                    if self.call_is_private() {
+                        if self.call_account.as_ref() == Some(&self.account().id) {
+                            self.apply(Action::OpenLockedFolder, ctx);
+                        }
+                        return None;
+                    }
+                    self.call_pip = !self.call_pip;
+                    self.call_surface_hidden = self.call_pip;
+                    if self.call_pip && self.call_fullscreen {
+                        self.set_call_fullscreen(ctx, false);
+                    }
                 }
             }
             other => return Some(other),
@@ -901,6 +938,7 @@ impl App {
         if self.call_account.as_ref() == Some(account) {
             self.call = None;
             self.call_account = None;
+            self.call_pip = false;
             self.call_surface_until = None;
             self.call_rings = None;
             self.call_cancel = None;
@@ -972,9 +1010,11 @@ mod tests {
             started: (phase == CallPhase::Active).then(Instant::now),
             muted: false,
             camera_on: false,
+            sharing_screen: false,
             speaker_muted: false,
             remote_video: false,
             video_requested: false,
+            peer_screen: false,
             outcome: None,
             peer_audio: None,
             lost_devices: Vec::new(),
@@ -1073,6 +1113,56 @@ mod tests {
     }
 
     #[test]
+    fn pip_detaches_call_surface_and_returns_cleanly() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _commands) = app(directory.path());
+        let ctx = egui::Context::default();
+        app.handle_call_update(update(1, CallPhase::Active));
+        assert!(!app.call_pip);
+        assert!(!app.call_surface_hidden);
+
+        // Entering full screen then toggling PiP leaves full screen and enables PiP
+        app.apply(Action::ToggleCallFullscreen, &ctx);
+        assert!(app.call_fullscreen);
+        app.apply(Action::ToggleCallPip, &ctx);
+        assert!(app.call_pip);
+        assert!(app.call_surface_hidden);
+        assert!(!app.call_fullscreen);
+
+        // Toggling again restores the surface
+        app.apply(Action::ToggleCallPip, &ctx);
+        assert!(!app.call_pip);
+        assert!(!app.call_surface_hidden);
+
+        // PiP then returning to call restores the surface
+        app.apply(Action::ToggleCallPip, &ctx);
+        assert!(app.call_pip);
+        assert!(app.call_surface_hidden);
+        app.apply(Action::ReturnToCall, &ctx);
+        assert!(!app.call_pip);
+        assert!(!app.call_surface_hidden);
+
+        // Locked chat protection: PiP refuses to detach while locked, prompts for unlock
+        app.chats[0].locked = true;
+        app.settings.set_chat_lock_code(Some("pass"));
+        app.apply(Action::ToggleCallPip, &ctx);
+        assert!(!app.call_pip);
+        assert_eq!(app.dialog, Some(Dialog::UnlockLockedChats));
+        app.apply(Action::UnlockLockedFolder("pass".into()), &ctx);
+        app.apply(Action::ToggleCallPip, &ctx);
+        assert!(app.call_pip);
+        // Closing the locked folder dismisses PiP
+        app.close_locked_folder();
+        assert!(!app.call_pip);
+        assert!(app.call_surface_hidden);
+
+        // Toggling PiP without a call is a no-op
+        app.call = None;
+        app.apply(Action::ToggleCallPip, &ctx);
+        assert!(!app.call_pip);
+    }
+
+    #[test]
     fn a_call_that_ends_puts_the_window_back_out_of_full_screen() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _) = app(directory.path());
@@ -1144,6 +1234,7 @@ mod tests {
                     id: ADA.to_owned(),
                     joined: true,
                     video,
+                    screen: false,
                 }],
             });
             update
@@ -1876,13 +1967,41 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
         let (generation, _) = press_call(&mut app, &mut commands, false);
+        app.call_pip = true;
+        app.call_surface_hidden = true;
         // The offer reached the worker first, under an older generation (no
         // call is ever given generation 0).
         app.handle_call_update(update(0, CallPhase::Incoming));
         assert_eq!(app.call.as_ref().unwrap().phase, CallPhase::Incoming);
+        assert!(
+            !app.call_pip,
+            "incoming call restores main surface from PiP"
+        );
+        assert!(!app.call_surface_hidden);
         // The worker refuses the placing call as busy; that is not drawn.
         app.handle_call_update(outgoing(generation, CallPhase::Placing).not_placed());
         assert_eq!(app.call.as_ref().unwrap().phase, CallPhase::Incoming);
+
+        let ctx = egui::Context::default();
+        for (current, replacement) in [(0, 2), (2, 3)] {
+            // Same-generation updates preserve the user's choice to detach.
+            assert_eq!(app.call.as_ref().unwrap().generation, current);
+            app.apply(Action::ToggleCallPip, &ctx);
+            assert!(app.call_pip);
+            assert!(app.call_surface_hidden);
+            app.handle_call_update(update(current, CallPhase::Incoming));
+            assert!(
+                app.call_pip,
+                "subsequent update for same call preserves PiP"
+            );
+            assert!(app.call_surface_hidden);
+
+            // Each newly ringing call restores the main surface.
+            app.handle_call_update(update(replacement, CallPhase::Incoming));
+            assert_eq!(app.call.as_ref().unwrap().generation, replacement);
+            assert!(!app.call_pip, "different incoming call resets PiP");
+            assert!(!app.call_surface_hidden);
+        }
     }
 
     #[test]

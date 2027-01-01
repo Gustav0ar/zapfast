@@ -53,6 +53,12 @@ impl Text {
         &self.placements
     }
 
+    /// The text as a screen reader reads it, without markup or emoji
+    /// placeholders.
+    pub fn accessible_text(&self) -> &str {
+        &self.accessible_text
+    }
+
     /// Returns the link at a character index.
     pub fn link_at(&self, character: usize) -> Option<&str> {
         self.links
@@ -313,6 +319,28 @@ pub fn paint_selectable(
     if visible {
         emoji::paint(ui, &text.galley, pos, &text.placements);
     }
+}
+
+/// Skip only paired emphasis markers, leaving code and literal prefixes intact.
+pub(crate) fn opening_text(text: &str) -> &str {
+    if !text.starts_with(['*', '_', '~']) {
+        return text;
+    }
+    let line = text.lines().next().unwrap_or_default();
+    let Some(span) = inline(line).into_iter().find(|span| !span.marker) else {
+        return text;
+    };
+    text.trim_start_matches(|c| match c {
+        '*' => span.bold,
+        '_' => span.italic,
+        '~' => span.strike,
+        _ => false,
+    })
+}
+
+/// Includes email addresses, unlike the web links used for previews.
+pub(crate) fn starts_with_link(word: &str) -> bool {
+    LinkScan::default().link_at(word, 0).is_some()
 }
 
 /// Paints `text` as [`paint_selectable`] does, but without letting it be
@@ -1709,7 +1737,38 @@ mod tests {
     /// A long line of markers that never close stays literal in a draft as
     /// in a message, without a search ahead from each marker (#1177).
     #[test]
-    fn a_long_line_of_unclosed_markers_stays_literal_in_a_draft() {
+    fn closers_match_a_scan_of_the_rest_of_the_line() {
+        let scan = |chars: &[char], from: usize, marker: char| {
+            (from..chars.len()).any(|at| chars[at] == marker && is_closer(chars, at))
+        };
+        let alphabet = ['*', '_', '~', 'a', ' '];
+        for length in 0..=6u32 {
+            for mut code in 0..alphabet.len().pow(length) {
+                let chars: Vec<char> = (0..length)
+                    .map(|_| {
+                        let c = alphabet[code % alphabet.len()];
+                        code /= alphabet.len();
+                        c
+                    })
+                    .collect();
+                let closers = last_closers(&chars, &[false; 6]);
+                for (index, marker) in ['*', '_', '~'].into_iter().enumerate() {
+                    for at in 0..chars.len() {
+                        assert_eq!(
+                            closers[index].is_some_and(|close| close > at),
+                            scan(&chars, at + 1, marker),
+                            "{chars:?} at {at}, {marker}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A long line of markers that never close stays literal, and parsing it
+    /// takes one pass over the line rather than one per marker.
+    #[test]
+    fn a_long_line_of_unclosed_markers_stays_literal() {
         let text = "_a ".repeat(20_000);
         assert_eq!(plain(&text, &[]), text);
         assert!(draft(&text).iter().all(|span| !span.marker));

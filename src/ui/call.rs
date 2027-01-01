@@ -9,7 +9,10 @@
 
 use std::time::Instant;
 
-use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, TextureOptions, Vec2, vec2};
+use egui::{
+    Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, TextureOptions, Vec2,
+    ViewportBuilder, ViewportId, vec2,
+};
 
 use crate::app::{App, CallPerson};
 use crate::bidi::{PainterExt as _, ResponseExt as _};
@@ -37,11 +40,16 @@ const VIDEO_SCRIM: Color32 = Color32::from_black_alpha(150);
 /// A call the reader stepped away from is drawn by [`strip`] instead.
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(call) = app.call.clone() else {
+        app.call_pip = false;
         return;
     };
     if app.call_surface_hidden {
+        if app.call_pip && call.phase.is_live() && !app.call_is_private() {
+            pip(app, ctx, &call);
+        }
         return;
     }
+    app.call_pip = false;
     let palette = app.palette;
     let peer = app.call_name();
     let picture = app.call_avatar();
@@ -319,6 +327,16 @@ fn live(
                     palette.secondary,
                 );
             }
+            // Ours is going out though theirs is not: the screen still says so.
+            if call.sharing_screen {
+                ui.add_space(4.0);
+                theme::text(
+                    ui,
+                    gettext(locale, "Sharing your screen"),
+                    theme::medium(12.5),
+                    palette.accent,
+                );
+            }
             notes(ui, locale, call, palette);
         });
     } else {
@@ -334,9 +352,25 @@ fn live(
             theme::medium(13.0),
             Color32::WHITE,
         );
+        // A peer sharing their screen says so on the plate: what is shown is a screen, all of it.
+        let sharing = if call.peer_screen {
+            Some(gettext(locale, "Sharing their screen").into_owned())
+        } else if call.sharing_screen {
+            Some(gettext(locale, "Sharing your screen").into_owned())
+        } else {
+            None
+        }
+        .map(|text| {
+            ui.painter()
+                .bidi_layout_no_wrap(text, theme::medium(12.5), Color32::WHITE)
+        });
+        let sharing_height = sharing.as_ref().map_or(0.0, |line| line.size().y);
         let inner = vec2(
-            name.size().x.max(line.size().x),
-            name.size().y + line.size().y,
+            name.size()
+                .x
+                .max(line.size().x)
+                .max(sharing.as_ref().map_or(0.0, |line| line.size().x)),
+            name.size().y + line.size().y + sharing_height,
         );
         let plate = Rect::from_center_size(
             egui::pos2(area.center().x, area.top() + 4.0 + inner.y / 2.0 + 6.0),
@@ -352,9 +386,19 @@ fn live(
         );
         ui.painter().galley(
             egui::pos2(plate.center().x - line.size().x / 2.0, top + name.size().y),
-            line,
+            line.clone(),
             Color32::WHITE,
         );
+        if let Some(sharing) = sharing {
+            ui.painter().galley(
+                egui::pos2(
+                    plate.center().x - sharing.size().x / 2.0,
+                    top + name.size().y + line.size().y,
+                ),
+                sharing,
+                Color32::WHITE,
+            );
+        }
         let below = Rect::from_min_max(
             egui::pos2(area.left(), plate.bottom() + 6.0),
             egui::pos2(area.right(), plate.bottom() + 60.0),
@@ -418,15 +462,31 @@ fn corner_buttons(
                 if theme::icon_button(ui, icon, 18.0, corner_tint, corner_hover, &tip).clicked() {
                     app.actions.push(Action::ToggleCallFullscreen);
                 }
+                if call.phase.is_live() {
+                    let pip_tip = gettext(locale, "Picture in picture");
+                    if theme::icon_button(
+                        ui,
+                        Icon::ExternalLink,
+                        18.0,
+                        corner_tint,
+                        corner_hover,
+                        &pip_tip,
+                    )
+                    .clicked()
+                    {
+                        app.actions.push(Action::ToggleCallPip);
+                    }
+                }
             });
         });
     });
 }
 
-/// Our own camera, in the top corner at its own shape and mirrored.
+/// Our own camera, in the top corner at its own shape and mirrored; our shared screen the same
+/// way, but never mirrored, since a mirrored screen reads backwards.
 fn own_preview(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette, area: Rect) {
     if call.video
-        && call.camera_on
+        && (call.camera_on || call.sharing_screen)
         && let Some(image) = app.call_local_frame.clone()
     {
         let bounds = vec2(area.width(), area.height()) * PREVIEW_SHARE;
@@ -439,13 +499,17 @@ fn own_preview(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Pa
             &image,
         );
         egui::Image::new((texture, size))
-            .uv(mirrored(WHOLE_PICTURE))
+            .uv(if call.sharing_screen {
+                WHOLE_PICTURE
+            } else {
+                mirrored(WHOLE_PICTURE)
+            })
             .corner_radius(CornerRadius::same(12))
             .paint_at(ui, at);
         ui.painter().rect_stroke(
             at,
             CornerRadius::same(12),
-            egui::Stroke::new(1.0, palette.outline),
+            palette.edge(),
             egui::StrokeKind::Outside,
         );
     }
@@ -605,7 +669,10 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
     // library refuses to turn a group's voice call into one, so no button
     // offers it.
     let camera = call.group.is_none() || call.video;
-    let buttons = if camera { 4.0 } else { 3.0 };
+    // Sharing the screen is offered in one-to-one calls; each system captures through its own
+    // means (`crate::screen`).
+    let share = crate::screen::SUPPORTED && call.group.is_none();
+    let buttons = 3.0 + f32::from(u8::from(camera)) + f32::from(u8::from(share));
     {
         ui.spacing_mut().item_spacing.x = CONTROL_GAP;
         let width = buttons * CONTROL + (buttons - 1.0) * CONTROL_GAP;
@@ -658,11 +725,48 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
             )
         };
         if camera {
-            let toggle = control(ui, icon, fill, tint, &tip, call.phase.is_connected());
+            // The screen has the picture while it is shared; the camera comes back when it ends.
+            let toggle = control(
+                ui,
+                icon,
+                fill,
+                tint,
+                &tip,
+                call.phase.is_connected() && !call.sharing_screen,
+            );
             if toggle.clicked() {
                 app.actions.push(Action::SetCallCamera(!call.camera_on));
             }
             device_menu(ui, app, &toggle, DeviceKind::Camera, call, palette);
+        }
+
+        // The screen: opens the system's own dialog for what to share, or ends the share.
+        if share {
+            let (fill, tint, tip) = if call.sharing_screen {
+                (
+                    palette.accent,
+                    palette.on_accent,
+                    gettext(locale, "Stop sharing your screen"),
+                )
+            } else {
+                (
+                    palette.surface_active,
+                    palette.text,
+                    gettext(locale, "Share your screen"),
+                )
+            };
+            let screen = control(
+                ui,
+                Icon::Monitor,
+                fill,
+                tint,
+                &tip,
+                call.phase.is_connected(),
+            );
+            if screen.clicked() {
+                app.actions
+                    .push(Action::SetCallScreenShare(!call.sharing_screen));
+            }
         }
 
         // The speaker: silences what this computer plays of the call, or
@@ -1235,8 +1339,12 @@ fn group_live(
                     if let Some(kept) = kept {
                         app.call_member_textures.insert(person.id.clone(), kept);
                     }
-                    let uv = cover_uv(image_size(&image), rect.size());
-                    video_tile(ui, &person.name, texture, uv, rect);
+                    if person.screen {
+                        screen_tile(ui, palette, locale, &person.name, texture, &image, rect);
+                    } else {
+                        let uv = cover_uv(image_size(&image), rect.size());
+                        video_tile(ui, &person.name, texture, uv, rect);
+                    }
                 }
                 None => person_tile(ui, locale, palette, person, rect),
             },
@@ -1332,19 +1440,54 @@ fn video_tile(ui: &mut egui::Ui, name: &str, texture: egui::TextureId, uv: Rect,
         .uv(uv)
         .corner_radius(CornerRadius::same(14))
         .paint_at(ui, rect);
-    // Cut to the plate's width by its end, so a long name keeps its start.
-    let width = rect.width() - 36.0;
+    name_plate(ui, name, rect);
+}
+
+/// A member's tile while they share their screen: all of it, at its own shape, on the tile's
+/// ground. A crop to the tile's shape, as a camera gets, would cut off the edges of a screen,
+/// where its menus and its text are.
+fn screen_tile(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    locale: Locale,
+    name: &str,
+    texture: egui::TextureId,
+    image: &egui::ColorImage,
+    rect: Rect,
+) {
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(14), tile_fill(palette));
+    let at = fit_inside(rect, image_size(image));
+    egui::Image::new((texture, at.size()))
+        .uv(WHOLE_PICTURE)
+        .corner_radius(CornerRadius::same(6))
+        .paint_at(ui, at);
+    name_plate(ui, &screen_sharing_text(locale, name), rect);
+}
+
+/// What the call says of someone sharing their screen.
+fn screen_sharing_text(locale: Locale, name: &str) -> String {
+    gettext(locale, "{name} is sharing their screen").replace("{name}", name)
+}
+
+/// The name on a plate in the corner of a tile.
+fn name_plate(ui: &mut egui::Ui, name: &str, rect: Rect) {
+    let max_width = rect.width() - 36.0;
+    if max_width <= 0.0 {
+        return;
+    }
     let label = super::widgets::line(
         ui,
         name,
         theme::semibold(13.0),
         Color32::WHITE,
-        width.max(0.0),
+        max_width,
         1,
     );
-    // A tile too narrow for even the ellipsis shows no plate, rather than
-    // one that runs off its edge.
-    if label.size().x > width + 0.5 {
+    if label.galley.text().is_empty()
+        || label.size().x + 36.0 > rect.width()
+        || label.size().y + 18.0 > rect.height()
+    {
         return;
     }
     let plate = Rect::from_min_size(
@@ -1525,6 +1668,203 @@ pub(crate) fn call_texture(
             });
             id
         }
+    }
+}
+
+/// The floating Picture-in-Picture window for active calls.
+pub fn pip(app: &mut App, ctx: &egui::Context, call: &CallUpdate) {
+    let peer = app.call_name();
+    let palette = app.palette;
+    let locale = app.locale;
+    let remote = if call.video {
+        if call.group.is_some() {
+            app.call_member_frames.values().next().cloned()
+        } else if call.remote_video {
+            app.call_remote_frame.clone()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let local_frame = (call.video && call.camera_on)
+        .then(|| app.call_local_frame.clone())
+        .flatten();
+    let picture = app.call_avatar();
+    let status_str = status(locale, call).to_string();
+
+    let viewport_id = ViewportId::from_hash_of("zapfast-call-pip");
+    let builder = ViewportBuilder::default()
+        .with_title(format!("ZapFast - {peer}"))
+        .with_inner_size([340.0, 220.0])
+        .with_min_inner_size([240.0, 160.0])
+        .with_always_on_top()
+        .with_decorations(true);
+
+    let mut actions = Vec::new();
+    let mut close_pip = false;
+
+    let mut local_texture = app.call_local_texture.take();
+    let mut remote_texture = app.call_remote_texture.take();
+
+    ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
+        if ui.input(|i| i.viewport().close_requested()) {
+            close_pip = true;
+        }
+
+        let area = ui.max_rect();
+        let backdrop = if remote.is_some() {
+            Color32::BLACK
+        } else {
+            palette.window
+        };
+        ui.painter().rect_filled(area, 0.0, backdrop);
+
+        if let Some(image) = &remote {
+            let at = fit_inside(area, image_size(image));
+            let texture = call_texture(ui, &mut remote_texture, "zapfast-call-remote-pip", image);
+            egui::Image::new((texture, at.size())).paint_at(ui, at);
+        } else {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(((area.height() - 90.0) / 2.0).max(8.0));
+                    widgets::avatar(ui, &palette, &peer, &call.chat, 48.0, picture.as_deref());
+                    ui.add_space(6.0);
+                    theme::text(ui, &peer, theme::semibold(13.0), palette.text);
+                    theme::text(ui, &status_str, theme::regular(11.0), palette.secondary);
+                });
+            });
+        }
+
+        // Small corner preview of own camera if active
+        if let Some(image) = &local_frame {
+            let bounds = vec2(area.width(), area.height()) * PREVIEW_SHARE;
+            let size = fit_inside(Rect::from_min_size(area.min, bounds), image_size(image)).size();
+            let at = Rect::from_min_size(
+                egui::pos2(area.right() - size.x - 8.0, area.top() + 8.0),
+                size,
+            );
+            let texture = call_texture(ui, &mut local_texture, "zapfast-call-local-pip", image);
+            egui::Image::new((texture, size))
+                .uv(mirrored(WHOLE_PICTURE))
+                .corner_radius(CornerRadius::same(8))
+                .paint_at(ui, at);
+            ui.painter().rect_stroke(
+                at,
+                CornerRadius::same(8),
+                egui::Stroke::new(1.0, palette.outline),
+                egui::StrokeKind::Outside,
+            );
+        }
+
+        // Bottom control bar (overlay)
+        let bar_height = 36.0;
+        let bar_rect = Rect::from_min_size(
+            egui::pos2(area.left(), area.bottom() - bar_height),
+            vec2(area.width(), bar_height),
+        );
+        ui.painter()
+            .rect_filled(bar_rect, 0.0, Color32::from_black_alpha(170));
+
+        let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
+        bar_ui.horizontal_centered(|ui| {
+            ui.add_space(8.0);
+            if call.phase == CallPhase::Incoming {
+                for (label, action) in [
+                    ("Answer", Action::AnswerCall),
+                    ("Decline", Action::DeclineCall),
+                    ("Return to the call", Action::ReturnToCall),
+                ] {
+                    if ui.button(gettext(locale, label).as_ref()).clicked() {
+                        actions.push(action);
+                    }
+                }
+                return;
+            }
+            let mic_icon = if call.muted { Icon::MicOff } else { Icon::Mic };
+            let mic_tip = if call.muted {
+                gettext(locale, "Unmute")
+            } else {
+                gettext(locale, "Mute")
+            };
+            let mic_tint = if call.muted {
+                palette.danger
+            } else {
+                Color32::WHITE
+            };
+            if theme::icon_button(ui, mic_icon, 14.0, mic_tint, Color32::LIGHT_GRAY, &mic_tip)
+                .clicked()
+            {
+                actions.push(Action::SetCallMuted(!call.muted));
+            }
+
+            if call.video {
+                ui.add_space(4.0);
+                let cam_icon = if call.camera_on {
+                    Icon::Video
+                } else {
+                    Icon::VideoOff
+                };
+                let cam_tip = if call.camera_on {
+                    gettext(locale, "Turn camera off")
+                } else {
+                    gettext(locale, "Turn camera on")
+                };
+                let cam_tint = if !call.camera_on {
+                    palette.danger
+                } else {
+                    Color32::WHITE
+                };
+                if theme::icon_button(ui, cam_icon, 14.0, cam_tint, Color32::LIGHT_GRAY, &cam_tip)
+                    .clicked()
+                {
+                    actions.push(Action::SetCallCamera(!call.camera_on));
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.0);
+                let hangup_tip = gettext(locale, "Hang up");
+                if theme::icon_button(
+                    ui,
+                    Icon::PhoneOff,
+                    15.0,
+                    palette.danger,
+                    Color32::from_rgb(255, 120, 120),
+                    &hangup_tip,
+                )
+                .clicked()
+                {
+                    actions.push(Action::HangupCall);
+                }
+
+                ui.add_space(4.0);
+                let expand_tip = gettext(locale, "Return to the call");
+                if theme::icon_button(
+                    ui,
+                    Icon::Maximize,
+                    14.0,
+                    Color32::WHITE,
+                    Color32::LIGHT_GRAY,
+                    &expand_tip,
+                )
+                .clicked()
+                {
+                    actions.push(Action::ReturnToCall);
+                }
+            });
+        });
+    });
+
+    app.call_local_texture = local_texture;
+    app.call_remote_texture = remote_texture;
+
+    if close_pip {
+        actions.push(Action::ReturnToCall);
+    }
+
+    for action in actions {
+        app.actions.push(action);
     }
 }
 

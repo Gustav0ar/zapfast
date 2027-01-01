@@ -6,7 +6,7 @@ the rules for changes; `CONTRIBUTING.md` lists the checks.
 
 ```sh
 cargo run --features demo -- --demo            # sample chats, no connection
-cargo run --features demo -- --demo-page login # or settings, pair, info, light, …
+cargo run --features demo -- --demo --demo-page login # or settings, pair, info, light, …
 cargo run --features demo -- --demo-shot shot.png --demo-page chat,light
 cargo run --features demo -- --demo-tour      # Space starts/replays a 41-second tour
 cargo run --features demo -- --demo-tour --demo-tour-script whats-new # what 0.16 added
@@ -64,6 +64,11 @@ search, and the light theme). `--demo-tour-script launch` is the default.
 Demo runs never open the microphone: recording plays back a synthetic tone.
 Use `--demo-page rtl-self` for a self-chat of mixed Hebrew, Arabic, and
 English lines.
+Use `--demo-page social-previews` for Instagram and Facebook reel posters
+and a landscape article preview. `instagram-preview`, `facebook-preview`,
+and `article-preview` show each separately; `instagram-post-preview` shows a
+square post with a wrapped link and timestamp. The Facebook example has a
+full-size image without an inline JPEG.
 Use `--demo-page composer-tools` to preview the WhatsApp-style composer pill
 and its attachment and poll menu, or `--demo-page location` for the location
 dialog with a spot pasted in, and `send-contact` for the contact picker
@@ -72,7 +77,8 @@ dialog with a spot pasted in, and `send-contact` for the contact picker
 with a stock picture in place of a real one, and `camera-failed` shows it
 without a camera. `typing`, `mention`, and
 `emoji-complete` preview the multiline field and inline suggestions;
-`composer-markup` a draft whose WhatsApp markup is styled as it is typed.
+`composer-markup` a draft whose WhatsApp markup is styled as it is typed, and
+`composer-format` the formatting bar over a selected word.
 `mention-everyone` shows the group's synthetic `@all` message with the
 everyone suggestion at the top of the composer list.
 Use `--demo-page blocked` to preview a blocked conversation, `blocked-contacts`
@@ -86,6 +92,7 @@ keeping the chat open and showing the retry error,
 the bubble, `motion-preview` opens the photo in the full-window viewer, and
 `motion-viewer` plays its clip there over the photo. `carousel-viewer` opens a
 carousel card's picture in the viewer, among the card's other pictures.
+`--demo-page label-menu` opens the keyboard label menu for the current chat.
 `--demo-page group-admin-message-menu` shows a member's recent message in a
 group we run with its menu open, where **Delete for everyone** is offered.
 `--demo-page private-reply-menu` shows a group message's menu with **Reply
@@ -95,9 +102,19 @@ locked.
 `--demo-page call-bubbles` ends a group with one call entry of each kind
 (answered with a length, unanswered, missed and declined, voice and video,
 ours and members'), and `call-entries` files the sample calls in a chat.
+`--demo-page forwarded-group` shows consecutive messages from one group member,
+including a forwarded photo with the sender's name above its label.
 `--demo-page video` shows a video and round video messages,
 `--demo-page video-expanded` the video playing in the full-window viewer, and
 `video-playing` or `note-playing` starts one of them, silently.
+`tiktok-video` shows a forwarded portrait video without an inline thumbnail
+before download; `tiktok-video-ready` shows its recovered first-frame poster.
+`video-preview` shows a downloaded portrait video with a small inline JPEG
+and no caption, for checking poster quality and the timestamp overlay.
+`video-preview-edited` also shows the edit indicator beside the timestamp.
+`--demo-page staged-video` stages a clip and a photo to send, with the clip's
+still under review, and `staged-video-playing` plays the clip there, silently;
+`staged-video-unplayable` stages an MP4 the review cannot show, with Open file.
 Locked chats preview with `channel`, `locked`, `locked-open` (the code is
 `demo-code`), `locked-prompt`, `locked-setup`, and `keyring`; the app lock
 with `app-lock` (the password is `demo-password`), `app-lock-wrong`,
@@ -109,6 +126,14 @@ chat's New group with two people picked and a search, `new-group-name` the
 group being named, and `new-group-creating` it on its way; `group-info`,
 `group-info-rename`, `group-info-saving`, and `group-info-locked` a group's
 editable info; `meta-ai` a Meta AI reply with code and a table.
+`--demo-page group-info-tags` opens Rust Berlin's member list with a tag beside
+Jonas. Open Family's info in the same demo to see his tag for that group. Use
+`--demo-page group-info-members` to capture the same panel without the tags.
+`--demo-page group-chat-tags` shows an inline tag beside the sender's name in
+a group chat. Use `--demo-page group-chat-tags-before` for the same chat without it.
+`--demo-page group-sender-usernames` shows a member tag and a username together,
+a quoted username, and senders identified by just a username or masked phone number.
+`--demo-page member-tag-edit` opens the editor for your own synthetic tag.
 The editable group includes a multiline description; the locked group has none.
 `archived-unread-120` archives that many unread chats, for the rail's count.
 For deterministic theme screenshots, `--demo-page settings,omarchy` and
@@ -118,6 +143,9 @@ Use `--demo-page communities` for the Communities tab with a community's
 overview, `communities-list` for the list alone, `communities-chat` for one of
 its groups open beside the list, and `community-chat` for a linked group with
 its chat-list community badge, header switcher, and info panel community card.
+Use `--demo --demo-page community-announcements` to see a centred announcement
+with a photo and reply count, or `--demo --demo-page announcement-replies` to
+open its reply popup.
 
 Use `--demo-page preview` for a photo viewer with three pictures, text between
 the second and third picture. Hover over the photo to show the previous/next
@@ -181,3 +209,8 @@ python3 scripts/render-demo.py raw.mp4 tour.json whats-new.mp4 --scale 1.5
 
 `--demo-page export-chat` shows the synthetic export dialog;
 `--demo-page export-chat-progress` shows its saved-message and attachment counts.
+`--demo-page pdf-preview` opens the native PDF viewer on a synthetic document,
+`pdf-preview,pdf-find` shows active search highlighting, and
+`pdf-preview,pdf-selection` shows selected text on the page.
+The desktop chat examples include `calendar`, `join-requests`, `channel-publish`,
+`recording-paused`, and `floating-video`.

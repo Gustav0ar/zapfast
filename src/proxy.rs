@@ -406,8 +406,7 @@ fn configured() -> &'static RwLock<Configured> {
     })
 }
 
-/// Applies the Settings value. An invalid value is ignored, so Settings
-/// validates before saving.
+/// Clear the cached download agent whenever the configured proxy changes.
 pub fn configure(setting: &str) {
     let mut configured = configured().write().unwrap_or_else(|e| e.into_inner());
     if configured.setting != setting.trim() {
@@ -417,20 +416,20 @@ pub fn configure(setting: &str) {
 }
 
 /// The proxy chosen in Settings, if any.
-pub fn from_settings() -> Option<Proxy> {
+pub fn from_settings() -> Result<Option<Proxy>, String> {
     let setting = configured()
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .setting
         .clone();
     (!setting.is_empty())
-        .then(|| Proxy::parse(&setting).ok())
-        .flatten()
+        .then(|| Proxy::parse(&setting))
+        .transpose()
 }
 
 /// The proxy for the WhatsApp connection: Settings, then the environment.
-pub fn for_whatsapp() -> Option<Proxy> {
-    from_settings().or_else(|| from_env("web.whatsapp.com"))
+pub fn for_whatsapp() -> Result<Option<Proxy>, String> {
+    Ok(from_settings()?.or_else(|| from_env("web.whatsapp.com")))
 }
 
 /// The ureq proxy for an address, or why downloads cannot use it.
@@ -474,7 +473,7 @@ fn chosen(
 /// hosts may go direct. Only exempting every host leaves the environment's
 /// proxy out.
 fn choice() -> Result<Option<ureq::Proxy>, String> {
-    let settings = from_settings();
+    let settings = from_settings()?;
     let environment = env_value().filter(|_| !exempts_all(&env_no_proxy()));
     chosen(
         settings.as_ref(),
@@ -552,7 +551,7 @@ pub fn https_ready() {
 /// The proxy for update checks: Settings, then the environment's.
 pub fn reqwest_proxy() -> Result<Option<reqwest::Proxy>, String> {
     updates_proxy(
-        from_settings().as_ref(),
+        from_settings()?.as_ref(),
         env_value().as_deref(),
         reqwest::NoProxy::from_env(),
     )

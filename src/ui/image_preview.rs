@@ -88,11 +88,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let area = egui::Area::new(modal_id())
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min);
+    let opened = super::anim::appear(ctx, modal_id(), super::anim::OPEN);
     let response = egui::Modal::new(modal_id())
         .area(area)
-        .frame(egui::Frame::new().fill(palette.overlay))
-        .backdrop_color(palette.shadow)
+        .frame(egui::Frame::new().fill(palette.overlay.gamma_multiply(opened)))
+        .backdrop_color(palette.shadow.gamma_multiply(opened))
         .show(ctx, |ui| {
+            ui.multiply_opacity(opened);
             // Sized to the window with no margin around it, so the field runs
             // edge to edge.
             ui.set_min_size(screen.size());
@@ -187,8 +189,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &chat,
                     &message,
                     &mut actions,
-                )
-                .map(|drawn| (drawn, stage))
+                );
+                None
             } else {
                 let still_draw = still(
                     app,
@@ -501,15 +503,18 @@ fn header(
             // it is. A picture opened on its own has nothing to act on.
             if has_message {
                 ui.add_space(8.0);
-                if theme::icon_button(
-                    ui,
-                    Icon::Reply,
-                    18.0,
-                    palette.secondary,
-                    palette.text,
-                    crate::i18n::gettext(app.locale, "Reply").as_ref(),
-                )
-                .clicked()
+                if app
+                    .chat(chat)
+                    .is_none_or(|row| !app.is_community_announcements(row))
+                    && theme::icon_button(
+                        ui,
+                        Icon::Reply,
+                        18.0,
+                        palette.secondary,
+                        palette.text,
+                        crate::i18n::gettext(app.locale, "Reply").as_ref(),
+                    )
+                    .clicked()
                 {
                     actions.push(Action::CloseImagePreview);
                     actions.push(Action::Reply(message.clone()));
@@ -765,6 +770,17 @@ fn probe_dimensions(ctx: &egui::Context, path: &Path, allow_cached_ready: bool) 
                 DimensionProbe::Ready(_) if allow_cached_ready => return entry,
                 DimensionProbe::Ready(_) => {}
             }
+        }
+        // Rapid navigation must not start an unbounded number of file readers.
+        if state
+            .entries
+            .values()
+            .filter(|p| matches!(p, DimensionProbe::Pending(_)))
+            .take(4)
+            .count()
+            == 4
+        {
+            return DimensionProbe::Ready(None);
         }
         if state.entries.len() >= DIMENSION_CACHE_CAP {
             state
@@ -1417,7 +1433,7 @@ fn video(
     chat: &str,
     message: &str,
     actions: &mut Vec<Action>,
-) -> Option<Rect> {
+) {
     let palette = app.palette;
     // A clip keeps its own shape: the decoded frame knows it, and 16:9 is only
     // what an undecoded poster falls back to.
@@ -1433,6 +1449,8 @@ fn video(
         );
     let size = fit(aspect, stage.size());
     let media = Rect::from_center_size(stage.center(), size);
+    // Register the backdrop first so controls beside a portrait clip get their clicks.
+    field_click(ui, stage, media, actions);
     // The player pauses a clip it has not been told about for 1.5 s, so the
     // viewer has to say it is still on screen, as the chat renderer does.
     app.video.saw(message);
@@ -1499,9 +1517,7 @@ fn video(
         actions.push(Action::CloseImagePreview);
     }
     if let (Some(status), Some(path)) = (status.as_ref(), path) {
-        // Loaded in the player: the bubble's own controls, along the bottom of
-        // the frame (play, the time, the seek bar, the sound, and back to the
-        // message), inside the frame, since the body is clipped to the stage.
+        // A portrait clip can use the stage beside it for its controls.
         if status.frame.is_none() {
             let disc = Rect::from_center_size(media.center(), Vec2::splat(64.0));
             theme::paint_spinner(ui, disc, 28.0, palette.text);
@@ -1517,7 +1533,7 @@ fn video(
             },
             message,
             path,
-            media,
+            super::conversation::video_controls_area(media, stage),
             status,
             actions,
         );
@@ -1546,7 +1562,6 @@ fn video(
             );
         }
     }
-    Some(media)
 }
 
 /// The album along the bottom: a thumbnail per item, the current one ringed.
@@ -2086,7 +2101,7 @@ pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
     let side = sticker_side(viewport, labels.len());
     let card = Frame::new()
         .fill(palette.overlay)
-        .stroke(Stroke::new(1.0, palette.outline))
+        .stroke(palette.edge())
         .corner_radius(CornerRadius::same(theme::RADIUS + 4))
         .inner_margin(Margin::same(20))
         .shadow(palette.modal_shadow());
@@ -2102,16 +2117,24 @@ pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
                 let (rect, response) =
                     ui.allocate_exact_size(Vec2::splat(side), egui::Sense::CLICK);
                 if let Some(message) = &preview.sound {
+                    let state = preview
+                        .sound_chat
+                        .as_deref()
+                        .or(app.open_chat.as_deref())
+                        .map_or(crate::audio::State::Idle, |chat| {
+                            app.player.status_for(chat, message).state
+                        });
                     super::conversation::sound_in_step(
                         ui.ctx(),
                         sticker_modal_id().with("sound-step"),
                         preview.path(),
-                        app.player.status(message).state,
+                        state,
                     );
                 }
                 paint_sticker(ui, &preview, rect, &palette);
                 if let Some(message) = &preview.sound {
-                    sticker_sound_badge(ui, app, message, rect);
+                    let sound_chat = preview.sound_chat.clone().or_else(|| app.open_chat.clone());
+                    sticker_sound_badge(ui, app, message, sound_chat.as_deref(), rect);
                 }
                 if response
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2164,23 +2187,29 @@ pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
 }
 
 /// The speaker over an audio sticker's large view, as on its bubble.
-fn sticker_sound_badge(ui: &mut egui::Ui, app: &mut App, message: &str, rect: egui::Rect) {
-    let Some(chat) = app.open_chat.clone() else {
+fn sticker_sound_badge(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    message: &str,
+    chat: Option<&str>,
+    rect: egui::Rect,
+) {
+    let Some(chat) = chat else {
         return;
     };
     let Some(audio) = app
         .conversations
-        .get(&chat)
+        .get(chat)
         .and_then(|conversation| conversation.message(message))
         .and_then(|row| row.content.sticker_audio())
     else {
         return;
     };
-    let state = app.player.status(message).state;
+    let state = app.player.status_for(chat, message).state;
     let id = sticker_modal_id().with("sound");
     let badge = super::conversation::sound_badge(ui, id, rect, state, audio, app.locale);
     if badge.clicked() {
-        let action = super::conversation::sound_action(&chat, message, audio, state);
+        let action = super::conversation::sound_action(chat, message, audio, state);
         app.actions.push(action);
     }
 }
@@ -2930,7 +2959,8 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
             prefetch_neighbors(&ctx, &mut preview, &small_album, Some(0));
             crate::image_cache::include(&ctx, "bytes://active-heavy", b"heavy");
-            crate::image_cache::sized(&ctx, "bytes://active-heavy", crate::image_cache::BUDGET);
+            crate::image_cache::registry(&ctx)
+                .sized("bytes://active-heavy", crate::image_cache::BUDGET);
             crate::image_cache::sweep(&ctx);
         });
         output.textures_delta.clear();
@@ -2998,7 +3028,7 @@ mod tests {
             crate::bounded_image::install(&ctx);
             let uri = crate::util::image_uri(&shown);
             crate::image_cache::touch_with_options(&ctx, &uri, VIEWER_TEXTURE_OPTIONS);
-            crate::image_cache::sized(&ctx, &uri, bytes);
+            crate::image_cache::registry(&ctx).sized(&uri, bytes);
             let mut preview =
                 PreviewState::new(Some(shown.clone()), "chat".into(), "m-shown".into());
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -3239,7 +3269,7 @@ mod tests {
         app.conversations.insert(
             "chat".into(),
             crate::app::Conversation {
-                messages: vec![row],
+                messages: vec![row].into(),
                 ..Default::default()
             },
         );

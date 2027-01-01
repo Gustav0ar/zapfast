@@ -56,13 +56,53 @@ impl WaitingReaction {
     }
 }
 
+pub(super) struct WaitingRsvp {
+    pub chat: String,
+    pub target: String,
+    pub sender: super::Jid,
+    pub payload: Vec<u8>,
+    pub iv: Vec<u8>,
+    queued: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct EarlyEvents {
+    attendance: Vec<WaitingRsvp>,
     reads: VecDeque<WaitingRead>,
     reactions: VecDeque<WaitingReaction>,
 }
 
 impl EarlyEvents {
+    pub(super) fn wait_rsvp(
+        &mut self,
+        chat: &str,
+        target: &str,
+        sender: &super::Jid,
+        payload: &[u8],
+        iv: &[u8],
+    ) {
+        self.prune(Instant::now());
+        if payload.len() > 4096 || iv.len() != 12 {
+            return;
+        }
+        if self.attendance.len() >= MAX_WAITING {
+            self.attendance.remove(0);
+        }
+        self.attendance.push(WaitingRsvp {
+            chat: chat.to_owned(),
+            target: target.to_owned(),
+            sender: sender.clone(),
+            payload: payload.to_vec(),
+            iv: iv.to_vec(),
+            queued: Instant::now(),
+        });
+    }
+    pub(super) fn take_rsvps(&mut self, chat: &str, id: &str) -> Vec<WaitingRsvp> {
+        self.attendance
+            .extract_if(.., |r| r.chat == chat && r.target == id)
+            .collect()
+    }
+
     /// Keeps the phone's read, or play, of a message we do not have yet.
     pub(super) fn wait_read(&mut self, chat: &str, id: &str, played: bool) {
         self.prune(Instant::now());
@@ -105,11 +145,31 @@ impl EarlyEvents {
         self.reactions.push_back(reaction);
     }
 
+    pub(super) fn has_pending(&self, chat: &str, id: &str) -> bool {
+        if self.attendance.is_empty() && self.reads.is_empty() && self.reactions.is_empty() {
+            return false;
+        }
+        self.attendance
+            .iter()
+            .any(|vote| vote.chat == chat && vote.target == id)
+            || self
+                .reads
+                .iter()
+                .any(|read| read.chat == chat && read.id == id)
+            || self
+                .reactions
+                .iter()
+                .any(|reaction| reaction.chat == chat && reaction.target == id)
+    }
+
     /// Whether the phone read this message before we had it, and if so
     /// whether it played it too.
     /// A privacy id's chat moved under its phone number can leave two
     /// entries for one message; both are taken, and a play in either counts.
     pub(super) fn take_read(&mut self, chat: &str, id: &str) -> Option<bool> {
+        if self.reads.is_empty() {
+            return None;
+        }
         let mut found = None;
         self.reads.retain(|read| {
             if read.chat == chat && read.id == id {
@@ -124,6 +184,9 @@ impl EarlyEvents {
 
     /// The reactions waiting for this message, oldest first.
     pub(super) fn take_reactions(&mut self, chat: &str, id: &str) -> Vec<WaitingReaction> {
+        if self.reactions.is_empty() {
+            return Vec::new();
+        }
         let mut taken = Vec::new();
         let mut kept = VecDeque::with_capacity(self.reactions.len());
         for reaction in self.reactions.drain(..) {
@@ -169,6 +232,14 @@ impl EarlyEvents {
                     .map(|reaction| reaction.target.clone()),
             )
             .collect();
+        for r in &mut self.attendance {
+            if r.chat == from {
+                r.chat = to.to_owned();
+            }
+            if r.chat == to {
+                ids.push(r.target.clone());
+            }
+        }
         ids.sort();
         ids.dedup();
         ids
@@ -177,11 +248,13 @@ impl EarlyEvents {
     /// Drops events whose message never came.
     pub(super) fn prune(&mut self, now: Instant) {
         let fresh = |queued: Instant| now.saturating_duration_since(queued) < MAX_AGE;
+        self.attendance.retain(|r| fresh(r.queued));
         self.reads.retain(|read| fresh(read.queued));
         self.reactions.retain(|reaction| fresh(reaction.queued));
     }
 
     pub(super) fn clear(&mut self) {
+        self.attendance.clear();
         self.reads.clear();
         self.reactions.clear();
     }
@@ -256,6 +329,26 @@ mod tests {
         early.wait_read("chat", "voice", false);
         assert_eq!(early.take_read("chat", "voice"), Some(true));
         assert_eq!(early.take_read("chat", "voice"), None);
+    }
+
+    #[test]
+    fn has_pending_matches_reads_and_reactions() {
+        let mut early = EarlyEvents::default();
+        assert!(!early.has_pending("chat", "m"));
+        early.wait_rsvp(
+            "chat",
+            "event",
+            &"1@s.whatsapp.net".parse().unwrap(),
+            &[1],
+            &[0; 12],
+        );
+        assert!(early.has_pending("chat", "event"));
+        early.wait_read("chat", "r", false);
+        early.wait_reaction(plain("a", "👍", 1));
+        assert!(early.has_pending("chat", "r"));
+        assert!(early.has_pending("chat", "m"));
+        assert!(!early.has_pending("chat", "other"));
+        assert!(!early.has_pending("other", "r"));
     }
 
     #[test]

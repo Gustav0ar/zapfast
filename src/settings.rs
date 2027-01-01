@@ -35,13 +35,25 @@ pub enum ThemeChoice {
     /// macOS's greys, light or dark as the system is, with bubbles shaped as
     /// Messages draws them.
     Messages,
+    /// WhatsApp Desktop's current neutral greys and green, light or dark as
+    /// the system is, with plain rounded bubbles that carry no tail.
+    WhatsApp,
+    /// True black for OLED screens, with no borders: always dark.
+    Amoled,
 }
 
 impl ThemeChoice {
     /// The choices Settings offers, on every platform. Messages shows the
     /// desktop through its window where the platform can, and is opaque in
     /// its own colours elsewhere (see [`crate::backdrop`]).
-    pub const ALL: &[ThemeChoice] = &[Self::System, Self::Light, Self::Dark, Self::Messages];
+    pub const ALL: &[ThemeChoice] = &[
+        Self::System,
+        Self::Light,
+        Self::Dark,
+        Self::Messages,
+        Self::WhatsApp,
+        Self::Amoled,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -49,17 +61,21 @@ impl ThemeChoice {
             Self::Light => "Light",
             Self::System => "Follow system",
             Self::Messages => "Messages",
+            Self::WhatsApp => "WhatsApp",
+            Self::Amoled => "AMOLED",
         }
     }
 
-    /// The choice's name in the interface's language. "Messages" is the
-    /// theme's own name, and stays.
+    /// The choice's name in the interface's language. "Messages",
+    /// "WhatsApp" and "AMOLED" are theme names, and stay.
     pub fn said(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Dark => crate::i18n::gettext(locale, "Dark"),
             Self::Light => crate::i18n::gettext(locale, "Light"),
             Self::System => crate::i18n::gettext(locale, "Follow system"),
             Self::Messages => "Messages".into(),
+            Self::WhatsApp => "WhatsApp".into(),
+            Self::Amoled => "AMOLED".into(),
         }
     }
 }
@@ -71,8 +87,11 @@ impl ThemeChoice {
 #[serde(rename_all = "lowercase")]
 pub enum TrayIcon {
     #[default]
+    #[serde(alias = "automatic", alias = "original")]
     Colour,
+    #[serde(alias = "dark_panel")]
     White,
+    #[serde(alias = "light_panel")]
     Black,
 }
 
@@ -94,6 +113,68 @@ impl FontChoice {
         match self {
             Self::System => "System",
             Self::Inter => "Inter",
+        }
+    }
+}
+
+/// The accent colour chosen in Settings, over the theme's own: buttons,
+/// selection, links' surroundings and your own message bubbles take it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    /// The theme's own accent.
+    #[default]
+    Theme,
+    Blue,
+    Purple,
+    Pink,
+    Red,
+    Orange,
+    Yellow,
+    /// The person's own colour, `Settings::accent_custom`.
+    Custom,
+}
+
+impl AccentColor {
+    /// The choices Settings offers, in its order.
+    pub const ALL: &[AccentColor] = &[
+        Self::Theme,
+        Self::Blue,
+        Self::Purple,
+        Self::Pink,
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+    ];
+
+    /// The colour, or `None` for the theme's own and for the person's own,
+    /// which [`Settings::accent_color`] knows. A palette makes it readable
+    /// on its surfaces ([`crate::theme::Palette::with_accent`]).
+    pub fn color(self) -> Option<egui::Color32> {
+        use egui::Color32;
+        Some(match self {
+            Self::Theme | Self::Custom => return None,
+            Self::Blue => Color32::from_rgb(0x29, 0x79, 0xff),
+            Self::Purple => Color32::from_rgb(0x8b, 0x5c, 0xff),
+            Self::Pink => Color32::from_rgb(0xff, 0x2e, 0x93),
+            Self::Red => Color32::from_rgb(0xff, 0x2d, 0x55),
+            Self::Orange => Color32::from_rgb(0xff, 0x6d, 0x00),
+            Self::Yellow => Color32::from_rgb(0xff, 0xd6, 0x00),
+        })
+    }
+
+    /// The choice's name in the interface's language.
+    pub fn said(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
+        use crate::i18n::pgettext;
+        match self {
+            Self::Theme => pgettext(locale, "accent colour", "Theme"),
+            Self::Blue => pgettext(locale, "accent colour", "Blue"),
+            Self::Purple => pgettext(locale, "accent colour", "Purple"),
+            Self::Pink => pgettext(locale, "accent colour", "Pink"),
+            Self::Red => pgettext(locale, "accent colour", "Red"),
+            Self::Orange => pgettext(locale, "accent colour", "Orange"),
+            Self::Yellow => pgettext(locale, "accent colour", "Yellow"),
+            Self::Custom => pgettext(locale, "accent colour", "Your own colour"),
         }
     }
 }
@@ -424,6 +505,8 @@ pub enum NotificationSound {
     None,
     /// An audio file ZapFast plays itself.
     Custom(std::path::PathBuf),
+    /// One of ZapFast's own synthesised sounds.
+    Tone(crate::notification_tones::Tone),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -433,11 +516,29 @@ pub struct Settings {
     #[serde(default)]
     pub version: u32,
     pub theme: ThemeChoice,
+    /// The accent over the theme's own, built-in and custom themes alike.
+    pub accent: AccentColor,
+    /// The colour last picked as the person's own accent, kept while a
+    /// preset is chosen so it can be picked again.
+    pub accent_custom: Option<[u8; 3]>,
+    /// How WhatsApp-style message bubbles are drawn.
+    pub bubble_shape: crate::theme::BubbleShape,
+    /// The size of the text inside message bubbles, in percent.
+    pub bubble_text_percent: u8,
+    /// Animated stickers and GIFs play on their own while on screen,
+    /// rather than only under the pointer.
+    pub autoplay_stickers: bool,
     /// Whether a `"system"` theme is really Messages. The file says
     /// `"system"` for Messages, which releases before it read as Follow
     /// system instead of rejecting the whole file; this marks the rest.
     #[serde(skip_serializing)]
     pub(crate) messages_theme: bool,
+    /// Whether a `"system"` theme is really WhatsApp, marked as Messages is.
+    #[serde(skip_serializing)]
+    pub(crate) whatsapp_theme: bool,
+    /// Keep settings readable by releases that predate AMOLED.
+    #[serde(skip_serializing)]
+    pub(crate) amoled_theme: bool,
     /// The interface's typeface.
     pub font: FontChoice,
     /// Windows and Linux: draw ZapFast's own title bar and window buttons
@@ -477,8 +578,16 @@ pub struct Settings {
     /// Whether Enter sends. Off, Enter adds a line and Ctrl+Enter (Cmd+Enter
     /// on macOS) sends.
     pub enter_sends: bool,
-    /// The picker's tab used last, which the emoji button opens again. A
-    /// value this build does not know reads as Emoji, keeping the rest.
+    /// Capitalize the initial letter when sending a new text message.
+    pub capitalize_messages: bool,
+    /// Keyboard hints: Escape leaves a text field, and F then labels what
+    /// can be clicked, for typing a label to click it. Off by default: it
+    /// changes what Escape and F do.
+    pub keyboard_hints: bool,
+    /// The emoji button opens the picker on the tab used last, rather than
+    /// always on Emoji.
+    pub remember_picker_tab: bool,
+    /// The picker's tab when it last closed, for `remember_picker_tab`.
     #[serde(deserialize_with = "picker_tab_or_emoji")]
     pub picker_tab: crate::model::PickerTab,
     /// Send read receipts, subject to the account privacy setting.
@@ -502,6 +611,12 @@ pub struct Settings {
     /// The hint bar under the composer, hidden with its × and shown again
     /// from the Keyboard shortcuts dialog.
     pub show_shortcut_hints: bool,
+    /// Show coloured mini pill badges for each chat's labels in the chat list.
+    pub show_label_pills: bool,
+    /// Maximum number of label mini pills drawn per chat card (`None` fits as
+    /// many as the row width allows, with `+N` for overflow).
+    #[serde(default)]
+    pub max_label_pills: Option<u8>,
     /// Recently used emoji, newest first.
     pub recent_emoji: Vec<String>,
     /// Emoji reaction usage on this device, most-used first (recent breaks ties).
@@ -534,6 +649,10 @@ pub struct Settings {
     /// with the phone's "Keep chats archived". Off, a new message brings the
     /// chat back to the list.
     pub keep_chats_archived: bool,
+    /// Sync labels bidirectionally with WhatsApp Custom Lists and Business
+    /// Labels. Off, labels stay local on this computer without deleting any
+    /// existing labels or memberships.
+    pub sync_whatsapp_lists: bool,
     /// Proxy for WhatsApp, media, and updates, such as
     /// `socks5h://127.0.0.1:9050`. Empty follows `ALL_PROXY` / `HTTPS_PROXY`.
     pub proxy: String,
@@ -544,6 +663,9 @@ pub struct Settings {
     pub check_for_updates: bool,
     /// Download verified updates in the background; restarting remains explicit.
     pub download_updates_automatically: bool,
+    /// The update the user closed in the banner, so it does not come back
+    /// for that version. A newer release shows its banner again.
+    pub dismissed_update: Option<String>,
     /// Voice and audio playback speed multiplier.
     pub voice_speed: f32,
     /// Pause other apps' media while recording, or while a voice message,
@@ -709,7 +831,14 @@ impl Default for Settings {
         Self {
             version: SETTINGS_VERSION,
             theme: ThemeChoice::System,
+            accent: AccentColor::Theme,
+            accent_custom: None,
+            bubble_shape: crate::theme::BubbleShape::Classic,
+            bubble_text_percent: 100,
+            autoplay_stickers: true,
             messages_theme: false,
+            whatsapp_theme: false,
+            amoled_theme: false,
             font: FontChoice::System,
             custom_titlebar: false,
             interface_language: None,
@@ -722,6 +851,9 @@ impl Default for Settings {
             search_pane_width: 380.0,
             info_pane_width: 380.0,
             enter_sends: true,
+            capitalize_messages: false,
+            keyboard_hints: false,
+            remember_picker_tab: true,
             picker_tab: crate::model::PickerTab::Emoji,
             send_read_receipts: true,
             send_typing: true,
@@ -732,6 +864,8 @@ impl Default for Settings {
             wallpaper_image: None,
             last_chat: None,
             show_shortcut_hints: true,
+            show_label_pills: true,
+            max_label_pills: None,
             recent_emoji: Vec::new(),
             reaction_emoji: Vec::new(),
             giphy_key: String::new(),
@@ -744,10 +878,12 @@ impl Default for Settings {
             group_sounds: true,
             download_folder: None,
             keep_chats_archived: true,
+            sync_whatsapp_lists: true,
             proxy: String::new(),
             remembered_call_proxy: None,
             check_for_updates: true,
             download_updates_automatically: false,
+            dismissed_update: None,
             save_contacts_to_phone: true,
             voice_speed: 1.0,
             pause_other_media: true,
@@ -783,6 +919,20 @@ pub const BUILT_IN_GIPHY_KEY: Option<&str> = match option_env!("ZAPFAST_GIPHY_KE
 };
 
 impl Settings {
+    /// The accent chosen over the theme's own, if any.
+    pub fn accent_color(&self) -> Option<egui::Color32> {
+        // Only AMOLED offers the setting, so only AMOLED takes it.
+        if self.theme != ThemeChoice::Amoled || self.custom_theme.is_some() {
+            return None;
+        }
+        match self.accent {
+            AccentColor::Custom => self
+                .accent_custom
+                .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b)),
+            accent => accent.color(),
+        }
+    }
+
     pub fn wallpaper_color_for(&self, dark: bool) -> WallpaperColor {
         if dark {
             self.dark_wallpaper_color
@@ -920,15 +1070,22 @@ impl Settings {
         serde_json::to_string_pretty(&self.to_file()?).map_err(std::io::Error::other)
     }
 
-    /// The settings as the file stores them: Messages is written as Follow
-    /// system plus a mark, so older releases still read the file.
+    /// The settings as the file stores them: Messages, WhatsApp and AMOLED are
+    /// written as Follow system plus a mark, so older releases still read the
+    /// file.
     fn to_file(&self) -> std::io::Result<serde_json::Value> {
         let mut value = serde_json::to_value(self).map_err(std::io::Error::other)?;
-        if self.theme == ThemeChoice::Messages
+        let mark = match self.theme {
+            ThemeChoice::Messages => Some("messages_theme"),
+            ThemeChoice::WhatsApp => Some("whatsapp_theme"),
+            ThemeChoice::Amoled => Some("amoled_theme"),
+            _ => None,
+        };
+        if let Some(mark) = mark
             && let Some(fields) = value.as_object_mut()
         {
             fields.insert("theme".into(), serde_json::to_value(ThemeChoice::System)?);
-            fields.insert("messages_theme".into(), true.into());
+            fields.insert(mark.into(), true.into());
         }
         if let Some(fields) = value.as_object_mut() {
             let written = WrittenTheme {
@@ -946,6 +1103,12 @@ impl Settings {
     fn migrate(&mut self) {
         if std::mem::take(&mut self.messages_theme) && self.theme == ThemeChoice::System {
             self.theme = ThemeChoice::Messages;
+        }
+        if std::mem::take(&mut self.whatsapp_theme) && self.theme == ThemeChoice::System {
+            self.theme = ThemeChoice::WhatsApp;
+        }
+        if std::mem::take(&mut self.amoled_theme) && self.theme == ThemeChoice::System {
+            self.theme = ThemeChoice::Amoled;
         }
         if self.version < 1 {
             // Old files store every field, so a default colour cannot be told
@@ -1046,17 +1209,17 @@ pub struct AccountSettings {
     /// The chip the Calls page last showed, as
     /// [`crate::model::CallFilter::key`] writes it; `None` shows every call.
     pub call_filter: Option<String>,
-    /// The theme Settings > Appearance chose while this account was on
-    /// screen. `None` until the account has been shown, which then keeps
-    /// the theme on screen as its own.
-    #[serde(deserialize_with = "or_none", skip_serializing_if = "Option::is_none")]
-    pub theme: Option<AccountTheme>,
-    /// Community JIDs pinned to the top of the Communities tab, in display order.
+    /// Community JIDs pinned to the top of the Communities tab.
     #[serde(default)]
     pub pinned_communities: Vec<String>,
     /// Community JIDs collapsed to their header row in the Communities tab.
     #[serde(default)]
     pub collapsed_communities: Vec<String>,
+    /// The theme Settings > Appearance chose while this account was on
+    /// screen. `None` until the account has been shown, which then keeps
+    /// the theme on screen as its own.
+    #[serde(deserialize_with = "or_none", skip_serializing_if = "Option::is_none")]
+    pub theme: Option<AccountTheme>,
 }
 
 /// Reads a theme that may be unreadable here (a choice a newer release
@@ -1123,9 +1286,9 @@ impl Default for AccountSettings {
             history_prefetch: false,
             list_filter: None,
             call_filter: None,
-            theme: None,
             pinned_communities: Vec::new(),
             collapsed_communities: Vec::new(),
+            theme: None,
         }
     }
 }
@@ -1144,9 +1307,9 @@ impl AccountSettings {
             history_prefetch: false,
             list_filter: None,
             call_filter: None,
-            theme: Some(settings.account_theme()),
             pinned_communities: Vec::new(),
             collapsed_communities: Vec::new(),
+            theme: Some(settings.account_theme()),
         }
     }
 
@@ -1284,14 +1447,17 @@ mod tests {
     /// Each theme's name goes through gettext as its own literal, so a
     /// catalog can say it. No catalog translates these yet, and the template
     /// is regenerated on main, so this file's own gettext call proves the
-    /// literal. "Messages" is the theme's own name, and stays.
+    /// literal. "Messages", "WhatsApp" and "AMOLED" are theme proper names, and stay.
     #[test]
     fn theme_names_are_asked_for_in_the_interface_language() {
         const SOURCE: &str = include_str!("settings.rs");
         for choice in ThemeChoice::ALL {
             let shown = choice.said(crate::i18n::Locale::default());
             assert_eq!(shown, choice.label(), "{choice:?}");
-            if *choice != ThemeChoice::Messages {
+            if !matches!(
+                choice,
+                ThemeChoice::Messages | ThemeChoice::WhatsApp | ThemeChoice::Amoled
+            ) {
                 assert!(
                     SOURCE.contains(&format!("gettext(locale, \"{}\")", choice.label())),
                     "{choice:?}: {:?} is not a gettext literal",
@@ -1311,6 +1477,7 @@ mod tests {
             ThemeChoice::Light,
             ThemeChoice::System,
             ThemeChoice::Messages,
+            ThemeChoice::WhatsApp,
         ] {
             let settings = Settings {
                 theme,
@@ -1381,13 +1548,55 @@ mod tests {
                 .contains("messages_theme")
         );
         assert_eq!(Settings::load(&path).theme, ThemeChoice::System);
+        let amoled = Settings {
+            theme: ThemeChoice::Amoled,
+            accent: AccentColor::Purple,
+            ..Settings::default()
+        };
+        amoled.save(&path).unwrap();
+        let saved = Settings::load(&path);
+        assert_eq!(saved.theme, ThemeChoice::Amoled);
+        assert_eq!(saved.accent, AccentColor::Purple);
+        assert_eq!(amoled.to_file().unwrap()["theme"], "system");
         // Files written by development builds before this still load.
         let parsed: Settings = serde_json::from_str(r#"{"theme":"messages"}"#).expect("parses");
         assert_eq!(parsed.theme, ThemeChoice::Messages);
+        let parsed: Settings = serde_json::from_str(r#"{"theme":"amoled"}"#).expect("parses");
+        assert_eq!(parsed.theme, ThemeChoice::Amoled);
+        assert_eq!(parsed.accent, AccentColor::Theme);
+        let parsed: Settings = serde_json::from_str(r#"{"accent":"purple"}"#).expect("parses");
+        assert_eq!(parsed.accent, AccentColor::Purple);
+        let parsed: Settings = serde_json::from_str(
+            r#"{"theme":"amoled","accent":"custom","accent_custom":[255,0,128]}"#,
+        )
+        .expect("parses");
+        assert_eq!(
+            parsed.accent_color(),
+            Some(egui::Color32::from_rgb(255, 0, 128))
+        );
         let mut cached = serde_json::to_value(crate::theme::Palette::dark()).unwrap();
         cached.as_object_mut().unwrap().remove("bubbles");
         let cached: crate::theme::Palette = serde_json::from_value(cached).unwrap();
         assert_eq!(cached.bubbles, crate::theme::BubbleStyle::WhatsApp);
+    }
+
+    /// The WhatsApp theme is written as Follow system plus its own mark, so
+    /// releases before it still read the file.
+    #[test]
+    fn whatsapp_theme_is_saved_as_follow_system_with_a_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = Settings {
+            theme: ThemeChoice::WhatsApp,
+            ..Settings::default()
+        };
+        settings.save(&path).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["theme"], "system");
+        assert_eq!(written["whatsapp_theme"], true);
+        assert!(written.get("messages_theme").is_none());
+        assert_eq!(Settings::load(&path).theme, ThemeChoice::WhatsApp);
     }
 
     #[test]
@@ -1396,6 +1605,7 @@ mod tests {
             serde_json::from_str(r#"{"theme":"light","future_field":1}"#).expect("parses");
         assert_eq!(parsed.theme, ThemeChoice::Light);
         assert!(parsed.enter_sends);
+        assert!(!parsed.capitalize_messages);
         assert!(parsed.check_for_updates);
         assert!(!parsed.download_updates_automatically);
         assert!(parsed.show_wallpaper);
@@ -1809,6 +2019,7 @@ mod tests {
         let settings = Settings {
             zoom: 1.25,
             enter_sends: false,
+            capitalize_messages: true,
             voice_speed: 1.5,
             pause_other_media: false,
             interface_language: Some(crate::i18n::Locale::German),

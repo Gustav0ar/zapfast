@@ -126,7 +126,7 @@ fn image_uri_for_platform(path: &str, windows: bool) -> String {
 }
 
 /// The local time zone.
-fn zone() -> jiff::tz::TimeZone {
+pub(crate) fn zone() -> jiff::tz::TimeZone {
     #[cfg(test)]
     if let Some(clock) = fixed_clock::get() {
         return clock.zone;
@@ -965,6 +965,16 @@ fn formatted_phone(input: &str) -> std::sync::Arc<str> {
     cache.order.push_back(Arc::clone(&key));
     cache.map.insert(key, Arc::clone(&formatted));
     formatted
+}
+
+/// Shows the calling code and last two digits of a digits-only phone number.
+pub(crate) fn masked_phone(digits: &str) -> Option<String> {
+    let (country, national) = digits.split_at_checked(country_code_len(digits))?;
+    if national.len() < 3 {
+        return None;
+    }
+    let suffix = national.get(national.len() - 2..)?;
+    Some(format!("+{country}∙∙∙∙∙∙{suffix}"))
 }
 
 /// Reads libphonenumber's metadata on a thread of its own, so the first

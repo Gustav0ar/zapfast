@@ -1,5 +1,5 @@
 //! The navigation rail on the left of the chat list, as WhatsApp's desktop
-//! clients have it: Chats, Calls, Updates and Communities at the top;
+//! clients have it: Chats, Calls, Groups, Updates and Communities at the top;
 //! Starred, Archived and Locked chats (while there are any), Settings and our
 //! own avatar (the account switcher) at the bottom. While the chat list is
 //! hidden, the chats'
@@ -11,7 +11,7 @@ use egui::{Frame, Margin, Rect, Sense, Vec2, vec2};
 use crate::app::App;
 use crate::bidi::ResponseExt as _;
 use crate::i18n::gettext;
-use crate::model::{Action, Page};
+use crate::model::{Action, ChatFilter, Page};
 use crate::theme::{self, Icon, Palette};
 
 use super::focus::{Stop, TabStop};
@@ -108,6 +108,8 @@ pub(crate) fn buttons_row(ctx: &egui::Context, hidden: bool, strip: bool) -> f32
 pub enum Destination {
     Chats,
     Calls,
+    /// Only the account's WhatsApp groups.
+    Groups,
     Updates,
     Communities,
     /// The unread chats of every account, with a second account linked.
@@ -118,14 +120,32 @@ pub enum Destination {
     Settings,
 }
 
+fn visible_group(app: &App, chat: &crate::model::Chat) -> bool {
+    chat.is_group() && !chat.locked && !chat.archived && !app.is_community_parent(chat)
+}
+
 impl Destination {
     /// Whether the window shows this destination now: its icon is lit.
     pub fn lit(self, app: &App) -> bool {
         let every = app.page == Page::Chats && app.show_all_unread;
         let chats = app.page == Page::Chats && !app.show_starred && !every;
         match self {
-            Self::Chats => chats && !app.show_archived && !app.locked_folder_open(),
+            Self::Chats => {
+                chats
+                    && !app.show_archived
+                    && !app.locked_folder_open()
+                    && app.label_filter.is_none()
+                    && (app.chat_filter != ChatFilter::Groups || app.searching())
+            }
             Self::Calls => app.page == Page::Calls,
+            Self::Groups => {
+                chats
+                    && !app.show_archived
+                    && !app.locked_folder_open()
+                    && app.label_filter.is_none()
+                    && app.chat_filter == ChatFilter::Groups
+                    && !app.searching()
+            }
             Self::Updates => app.page == Page::Updates,
             Self::Communities => app.page == Page::Communities,
             Self::AllUnread => every,
@@ -141,6 +161,7 @@ impl Destination {
     pub fn offered(self, app: &App) -> bool {
         match self {
             Self::AllUnread => app.offers_all_unread(),
+            Self::Groups => app.chats.iter().any(|chat| visible_group(app, chat)),
             Self::Archived => app.archived_count() > 0 || app.show_archived,
             Self::Locked => app.locked_count() > 0 || app.locked_folder_open(),
             _ => true,
@@ -155,6 +176,11 @@ impl Destination {
         // unread chats, which are not a toggle either.
         if app.show_all_unread && !matches!(self, Self::AllUnread | Self::Settings) {
             actions.push(Action::ShowAllUnread(false));
+        }
+        // Only Groups keeps the groups filter: every other destination shows
+        // the list it names, not the groups left behind.
+        if app.chat_filter == ChatFilter::Groups && !matches!(self, Self::Groups) {
+            actions.push(Action::SetChatFilter(ChatFilter::All));
         }
         let to_chats = |actions: &mut Vec<Action>| {
             if app.page != Page::Chats {
@@ -173,10 +199,34 @@ impl Destination {
                 if app.locked_folder {
                     actions.push(Action::CloseLockedFolder);
                 }
+                if app.label_filter.is_some() {
+                    actions.push(Action::SelectLabel(None));
+                }
             }
             Self::Calls => {
                 if app.page != Page::Calls {
                     actions.push(Action::Open(Page::Calls));
+                }
+            }
+            Self::Groups => {
+                if !self.lit(app) {
+                    to_chats(&mut actions);
+                    if app.show_archived {
+                        actions.push(Action::ShowArchived(false));
+                    }
+                    if app.locked_folder {
+                        actions.push(Action::CloseLockedFolder);
+                    }
+                    if app.label_filter.is_some() {
+                        actions.push(Action::SelectLabel(None));
+                    }
+                    // A search keeps its own results and ignores the groups
+                    // filter, so a list of only groups starts with an empty
+                    // search, as the archive does.
+                    if app.searching() || !app.search.is_empty() {
+                        actions.push(Action::Search(String::new()));
+                    }
+                    actions.push(Action::SetChatFilter(ChatFilter::Groups));
                 }
             }
             Self::Updates => {
@@ -283,12 +333,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         .filter(|destination| destination.offered(app))
         .collect();
         let foot = bottom.len() as f32 * (PLATE + GAP) + GAP + AVATAR + GAP;
-        let top = [
+        let top: Vec<Destination> = [
             Destination::Chats,
             Destination::Calls,
+            Destination::Groups,
             Destination::Updates,
             Destination::Communities,
-        ];
+        ]
+        .into_iter()
+        .filter(|destination| destination.offered(app))
+        .collect();
         let minimum = top.len() as f32 * PLATE
             + (top.len() - 1) as f32 * GAP
             + foot
@@ -330,7 +384,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                     ui.cursor().min + vec2(width / 2.0, 0.0),
                     vec2(DIVIDER, 1.0),
                 );
-                ui.painter().rect_filled(line, 0.0, palette.outline);
+                ui.painter().rect_filled(line, 0.0, palette.hairline());
                 ui.add_space(GAP / 2.0);
                 let middle = (ui.available_height() - foot).max(MIN_AVATARS);
                 ui.allocate_ui_with_layout(
@@ -420,6 +474,18 @@ fn destination_button(
                 super::keys::label("Ctrl+Shift+2")
             ),
         ),
+        Destination::Groups => {
+            badge = app
+                .chats
+                .iter()
+                .filter(|chat| chat.looks_unread() && visible_group(app, chat))
+                .count() as u32;
+            (
+                Icon::Users,
+                Stop::GroupsTab,
+                gettext(app.locale, "Groups").into_owned(),
+            )
+        }
         Destination::Updates => (
             Icon::CircleDashed,
             Stop::Updates,
@@ -430,11 +496,7 @@ fn destination_button(
             ),
         ),
         Destination::Communities => {
-            badge = app
-                .communities
-                .iter()
-                .map(|c| app.community_unread(c))
-                .sum::<usize>() as u32;
+            badge = app.communities_unread() as u32;
             (
                 Icon::Users,
                 Stop::Communities,
@@ -591,6 +653,7 @@ mod tests {
             [
                 Destination::Chats,
                 Destination::Calls,
+                Destination::Groups,
                 Destination::Updates,
                 Destination::Communities,
                 Destination::AllUnread,
@@ -604,6 +667,14 @@ mod tests {
             .collect::<Vec<_>>()
         };
         assert_eq!(lit(&app), [Destination::Chats]);
+        app.chat_filter = ChatFilter::Groups;
+        assert_eq!(lit(&app), [Destination::Groups]);
+        assert!(!Destination::Chats.lit(&app), "only Groups is lit");
+        assert_eq!(
+            Destination::Chats.actions(&app).as_slice(),
+            &[Action::SetChatFilter(ChatFilter::All)]
+        );
+        app.chat_filter = ChatFilter::All;
         app.show_archived = true;
         assert_eq!(lit(&app), [Destination::Archived]);
         app.show_archived = false;
@@ -613,6 +684,60 @@ mod tests {
         assert_eq!(lit(&app), [Destination::Calls]);
         app.page = Page::Wallpaper;
         assert_eq!(lit(&app), [Destination::Settings]);
+    }
+
+    #[test]
+    fn groups_is_offered_with_a_group_and_leaves_the_other_lists() {
+        let (_root, mut app) = app();
+        assert!(!Destination::Groups.offered(&app));
+        app.chats
+            .push(crate::model::Chat::new("1@g.us".into(), "Team".into()));
+        assert!(Destination::Groups.offered(&app));
+        app.chats[0].locked = true;
+        assert!(!Destination::Groups.offered(&app));
+        app.chats[0].locked = false;
+        app.page = Page::Calls;
+        app.show_starred = true;
+        app.show_archived = true;
+        assert_eq!(
+            Destination::Groups.actions(&app).as_slice(),
+            &[
+                Action::Open(Page::Chats),
+                Action::ToggleStarred,
+                Action::ShowArchived(false),
+                Action::SetChatFilter(ChatFilter::Groups),
+            ]
+        );
+        app.page = Page::Chats;
+        app.show_starred = false;
+        app.show_archived = false;
+        app.chat_filter = ChatFilter::Groups;
+        assert!(Destination::Groups.actions(&app).is_empty(), "not a toggle");
+    }
+
+    #[test]
+    fn groups_clears_a_search_and_other_destinations_leave_the_groups_filter() {
+        let (_root, mut app) = app();
+        app.search = "ada".into();
+        let actions = Destination::Groups.actions(&app);
+        assert!(actions.contains(&Action::Search(String::new())));
+        assert!(actions.contains(&Action::SetChatFilter(ChatFilter::Groups)));
+        app.search.clear();
+        app.chat_filter = ChatFilter::Groups;
+        app.search_kind = crate::model::SearchKind::Photos;
+        assert!(!Destination::Groups.lit(&app));
+        assert!(
+            Destination::Groups
+                .actions(&app)
+                .contains(&Action::Search(String::new()))
+        );
+        for destination in [Destination::Calls, Destination::Updates] {
+            assert!(
+                destination
+                    .actions(&app)
+                    .contains(&Action::SetChatFilter(ChatFilter::All))
+            );
+        }
     }
 
     #[test]

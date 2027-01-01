@@ -115,16 +115,20 @@ pub fn acquire(dir: &Path, waker: &crate::backend::Waker, verb: &str) -> Outcome
     // A copy from before the lock only knows `show` and `ping`. Anything else
     // asked of one surfaces its window rather than running a second ZapFast
     // beside it.
-    let legacy = legacy_verb(verb);
-    let user = user_of(dir);
-    if legacy_instance_answers(legacy, user.as_deref()) {
-        return if legacy == verb {
-            Outcome::Surfaced
-        } else {
-            Outcome::Outdated
-        };
-    }
-    let legacy = listen_legacy(Arc::clone(&commands), waker.clone(), user).err();
+    let legacy = if crate::paths::preview_root().is_none() {
+        let legacy = legacy_verb(verb);
+        let user = user_of(dir);
+        if legacy_instance_answers(legacy, user.as_deref()) {
+            return if legacy == verb {
+                Outcome::Surfaced
+            } else {
+                Outcome::Outdated
+            };
+        }
+        listen_legacy(Arc::clone(&commands), waker.clone(), user).err()
+    } else {
+        None
+    };
     Outcome::Only(Guard {
         commands,
         legacy,
@@ -197,7 +201,8 @@ pub enum Sent {
 /// none: for a command-line action that only makes sense while ZapFast runs.
 pub fn send(dir: &Path, verb: &str) -> Sent {
     sent(slot(dir).send(verb).map(drop), || {
-        legacy_instance_answers_ping(user_of(dir).as_deref())
+        crate::paths::preview_root().is_none()
+            && legacy_instance_answers_ping(user_of(dir).as_deref())
     })
 }
 

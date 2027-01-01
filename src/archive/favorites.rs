@@ -205,6 +205,12 @@ impl Archive {
             "UPDATE favorite_changes SET chat = ?2 WHERE chat = ?1",
             params![from, to],
         )?;
+        // Only rewrite the alias being moved. A different JID supplied
+        // by the phone for the existing favorite belongs to that row.
+        transaction.execute(
+            "UPDATE favorites SET jid = ?2 WHERE chat = ?2 AND jid = ?1",
+            params![from, to],
+        )?;
         Ok(moved)
     }
 }
@@ -296,7 +302,11 @@ mod tests {
         connection.execute_batch(SCHEMA).unwrap();
         adopt_local_marks(&connection).unwrap();
         adopt_local_marks(&connection).unwrap();
-        let archive = Archive { connection };
+        let archive = Archive {
+            connection,
+            has_chat_removals: std::sync::atomic::AtomicBool::new(false),
+            has_message_removals: std::sync::atomic::AtomicBool::new(false),
+        };
         assert_eq!(chats(&archive), ["x@s.whatsapp.net"]);
         archive
             .apply_phone_favorites(&[favorite("p@s.whatsapp.net")], 1)

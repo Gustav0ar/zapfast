@@ -1,6 +1,6 @@
 //! Shared avatars, fields, menus, and badges.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use egui::{
     Align, Color32, CornerRadius, Layout, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
@@ -9,6 +9,7 @@ use egui::{
 use fastframe_ui::MessageStatus;
 use fastframe_ui::paint::{self, fill_outline};
 
+use super::focus::{Stop, TabStop};
 use crate::bidi;
 use crate::bidi::{PainterExt as _, ResponseExt as _, TextEditExt as _};
 use crate::emoji;
@@ -113,9 +114,26 @@ pub fn line(
     width: f32,
     max_rows: usize,
 ) -> Line {
+    formatted_line(
+        ui,
+        text,
+        egui::TextFormat::simple(font, color),
+        width,
+        max_rows,
+    )
+}
+
+/// A truncated line with explicit text formatting, including custom leading.
+pub fn formatted_line(
+    ui: &Ui,
+    text: &str,
+    format: egui::TextFormat,
+    width: f32,
+    max_rows: usize,
+) -> Line {
     let single = text.lines().next().unwrap_or_default();
     if max_rows == 1 && single.chars().any(bidi::is_strong_rtl) {
-        return rtl_line(ui, text, single, font, color, width);
+        return rtl_line(ui, text, single, format, width);
     }
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
@@ -124,7 +142,6 @@ pub fn line(
     job.wrap.break_anywhere = max_rows == 1;
     job.wrap.overflow_character = Some('…');
     let mut placements = Vec::new();
-    let format = egui::TextFormat::simple(font, color);
     emoji::append(
         ui,
         &mut job,
@@ -148,15 +165,7 @@ pub fn line(
 /// letter mid-line and the reordered line overflowed its width (#72). The
 /// longest start of the text that fits beside an ellipsis is laid out
 /// whole instead, so the ellipsis ends the text as a reader expects.
-fn rtl_line(
-    ui: &Ui,
-    text: &str,
-    single: &str,
-    font: egui::FontId,
-    color: Color32,
-    width: f32,
-) -> Line {
-    let format = egui::TextFormat::simple(font, color);
+fn rtl_line(ui: &Ui, text: &str, single: &str, format: egui::TextFormat, width: f32) -> Line {
     let layout = |shown: &str| {
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = f32::INFINITY;
@@ -391,6 +400,54 @@ pub fn scaled_image(ui: &Ui, path: &Path, size: Vec2) -> egui::Image<'static> {
     egui::Image::new(uri)
 }
 
+/// The largest copy of `picture` already decoded and ready at another size.
+fn standin(ui: &Ui, picture: &Path, size: Vec2) -> Option<egui::Image<'static>> {
+    let file_uri = crate::util::image_uri(picture);
+    crate::image_cache::resident_scaled_candidates(ui.ctx(), &file_uri)
+        .into_iter()
+        .find_map(|uri| {
+            let image = egui::Image::new(uri.clone()).fit_to_exact_size(size);
+            let ready = matches!(
+                image.load_for_size(ui.ctx(), size),
+                Ok(egui::load::TexturePoll::Ready { .. })
+            );
+            ready.then(|| {
+                crate::image_cache::touch(ui.ctx(), &uri);
+                image
+            })
+        })
+}
+
+/// Which of a chat's two pictures to draw at `size` points: the large one, or
+/// the small one while the large one is still being decoded or fails to decode.
+/// They are separate files, so without this the initials flash between the two.
+pub fn ready_picture(
+    ui: &Ui,
+    size: f32,
+    full: Option<PathBuf>,
+    small: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let (Some(large), Some(_)) = (&full, &small) else {
+        return full.or(small);
+    };
+    let size = Vec2::splat(size);
+    match scaled_image(ui, large, size)
+        .fit_to_exact_size(size)
+        .load_for_size(ui.ctx(), size)
+    {
+        Ok(egui::load::TexturePoll::Ready { .. }) => full,
+        Ok(egui::load::TexturePoll::Pending { .. }) if standin(ui, large, size).is_some() => full,
+        Ok(egui::load::TexturePoll::Pending { .. }) => small,
+        Err(_) => {
+            note_failed_picture(ui.ctx(), large);
+            if !large.is_file() {
+                ui.ctx().request_repaint_after(crate::app::PICTURE_CHECK);
+            }
+            small
+        }
+    }
+}
+
 /// Round profile picture, or id-colored initials when no picture is available.
 pub fn avatar(
     ui: &mut Ui,
@@ -446,19 +503,44 @@ pub fn paint_avatar(
         let image = scaled_image(ui, picture, Vec2::splat(size))
             .fit_to_exact_size(Vec2::splat(size))
             .corner_radius(size / 2.0);
+        // The last texture this picture had at any size, so a size still
+        // decoding (the header's, when a chat opens) shows the picture
+        // scaled rather than flashing the initials.
+        let shown = egui::Id::unique(("avatar-shown", picture));
         match image.load_for_size(ui.ctx(), Vec2::splat(size)) {
-            Ok(egui::load::TexturePoll::Ready { .. }) => {
+            Ok(egui::load::TexturePoll::Ready { texture }) => {
                 image.paint_at(ui, rect);
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(shown, texture.id));
                 painted = true;
             }
-            Ok(egui::load::TexturePoll::Pending { .. }) => {}
+            // Keep a copy decoded at another size on screen until then.
+            Ok(egui::load::TexturePoll::Pending { .. }) => {
+                if let Some(image) = standin(ui, picture, Vec2::splat(size)) {
+                    image.corner_radius(size / 2.0).paint_at(ui, rect);
+                    painted = true;
+                } else if let Some(texture) = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<egui::TextureId>(shown))
+                    .filter(|&texture| texture_alive(ui.ctx(), texture))
+                {
+                    egui::Image::new((texture, Vec2::splat(size)))
+                        .corner_radius(size / 2.0)
+                        .paint_at(ui, rect);
+                    painted = true;
+                }
+            }
             // The file may be gone from the cache folder: wake once the app
             // next checks pictures against the disk, so it fetches it again.
-            // A file that is there but unreadable has nothing to wait for.
-            Err(_) if !picture.is_file() => {
-                ui.ctx().request_repaint_after(crate::app::PICTURE_CHECK);
+            // A file that is there but unreadable has nothing to wait for
+            // until it changes. Either way egui keeps the failure, so it is
+            // noted for the app to forget once the file is back or rewritten.
+            Err(_) => {
+                note_failed_picture(ui.ctx(), picture);
+                if !picture.is_file() {
+                    ui.ctx().request_repaint_after(crate::app::PICTURE_CHECK);
+                }
             }
-            Err(_) => {}
         }
     }
     if !painted {
@@ -479,6 +561,57 @@ pub fn paint_avatar(
             }
         }
     }
+}
+
+/// Pictures whose load failed, with the time their file had then (none
+/// while it was missing).
+#[derive(Clone, Default)]
+struct FailedPictures(std::collections::HashMap<std::path::PathBuf, Option<std::time::SystemTime>>);
+
+fn failed_pictures_id() -> egui::Id {
+    egui::Id::unique("failed-pictures")
+}
+
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
+/// Notes that `picture` failed to load, unless it already is.
+fn note_failed_picture(ctx: &egui::Context, picture: &Path) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<FailedPictures>(failed_pictures_id())
+            .0
+            .entry(picture.to_path_buf())
+            .or_insert_with(|| modified(picture));
+    });
+}
+
+/// Takes the pictures that failed to load and whose file has since come
+/// back or been rewritten, for the app to have egui read them afresh. A
+/// file still missing, or unchanged and unreadable, stays noted, so a broken
+/// file is not reread every frame.
+pub fn failed_pictures_back(ctx: &egui::Context) -> Vec<std::path::PathBuf> {
+    let Some(failed) = ctx.data(|data| data.get_temp::<FailedPictures>(failed_pictures_id()))
+    else {
+        return Vec::new();
+    };
+    let back: Vec<_> = failed
+        .0
+        .iter()
+        .filter(|(path, at)| modified(path).is_some_and(|now| Some(now) != **at))
+        .map(|(path, _)| path.clone())
+        .collect();
+    if !back.is_empty() {
+        ctx.data_mut(|data| {
+            let failed = data.get_temp_mut_or_default::<FailedPictures>(failed_pictures_id());
+            for path in &back {
+                failed.0.remove(path);
+            }
+        });
+    }
+    back
 }
 
 /// What an avatar without a picture shows on its coloured circle.
@@ -656,8 +789,8 @@ pub fn mention_badge(ui: &Ui, palette: &Palette, at: egui::Pos2) -> f32 {
 
 /// Empty unread reminder: the same round as a count badge, with no digit.
 pub fn unread_dot(ui: &Ui, palette: &Palette, at: egui::Pos2, muted: bool) -> f32 {
-    let fill = if muted { palette.dim } else { palette.accent };
-    ui.painter().circle_filled(at, 5.0, fill);
+    let _ = muted;
+    ui.painter().circle_filled(at, 5.0, palette.accent);
     10.0
 }
 
@@ -1191,11 +1324,8 @@ fn next_with_letter(letters: &[Option<char>], from: Option<usize>, typed: char) 
 
 pub fn menu_separator(ui: &mut Ui, palette: &Palette) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
-    ui.painter().hline(
-        rect.x_range().shrink(6.0),
-        rect.center().y,
-        Stroke::new(1.0, palette.outline),
-    );
+    ui.painter()
+        .hline(rect.x_range().shrink(6.0), rect.center().y, palette.edge());
 }
 
 /// Shows `frame` raised like a message bubble: the same soft lift shadow
@@ -1215,7 +1345,7 @@ pub fn raised<R>(
 pub fn menu_frame(palette: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.overlay)
-        .stroke(Stroke::new(1.0, palette.outline))
+        .stroke(palette.edge())
         .corner_radius(CornerRadius::same(theme::RADIUS))
         .inner_margin(egui::Margin::same(6))
         .shadow(palette.float_shadow())
@@ -1704,10 +1834,26 @@ fn vertical_fade(ui: &Ui, rect: Rect, top: Color32, bottom: Color32) {
     ui.painter().add(egui::Shape::mesh(mesh));
 }
 
+/// Stable id for a chip row's pending programmatic horizontal scroll target.
+fn chip_scroll_target_id(id_salt: &str) -> egui::Id {
+    egui::Id::unique(("chip-scroll-target", id_salt))
+}
+
+/// Stable id for a chip row's left scroll button, used by interaction tests.
+pub fn chip_scroll_left_id(id_salt: &str) -> egui::Id {
+    egui::Id::unique(("chip-scroll-left", id_salt))
+}
+
+/// Stable id for a chip row's right scroll button, used by interaction tests.
+pub fn chip_scroll_right_id(id_salt: &str) -> egui::Id {
+    egui::Id::unique(("chip-scroll-right", id_salt))
+}
+
 /// A horizontal row of chips that scrolls when it overflows. It draws no
 /// scroll bar, which has no room of its own and would lie over the chips: the
-/// clipped chip and the edge's fade say there is more. A plain mouse wheel
-/// scrolls the row, since most mice have no sideways wheel.
+/// clipped chip, edge fades, and clickable scroll buttons say there is more. A
+/// plain mouse wheel also scrolls the row, since most mice have no sideways
+/// wheel.
 pub fn chip_scroll_row<R>(
     ui: &mut Ui,
     id_salt: &str,
@@ -1718,6 +1864,9 @@ pub fn chip_scroll_row<R>(
     // is pushed against the right edge by the room it left last frame, and a
     // longer one opens scrolled to its right end, on the first chip.
     let natural_id = egui::Id::unique(("chip-row-width", id_salt));
+    let pending_offset = ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<f32>(chip_scroll_target_id(id_salt)));
     let natural = ui
         .ctx()
         .data(|data| data.get_temp::<f32>(natural_id))
@@ -1730,23 +1879,26 @@ pub fn chip_scroll_row<R>(
     let output = ui
         .scope(|ui| {
             ui.style_mut().always_scroll_the_only_direction = true;
-            egui::ScrollArea::horizontal()
+            let mut area = egui::ScrollArea::horizontal()
                 .id_salt(id_salt)
                 .stick_to_right(rtl)
                 .animated(false)
                 .auto_shrink([false, true])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    if pad > 0.0 {
-                        ui.horizontal(|ui| {
-                            ui.add_space(pad);
-                            add_contents(ui)
-                        })
-                        .inner
-                    } else {
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            if let Some(offset) = pending_offset {
+                area = area.horizontal_scroll_offset(offset);
+            }
+            area.show(ui, |ui| {
+                if pad > 0.0 {
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
                         add_contents(ui)
-                    }
-                })
+                    })
+                    .inner
+                } else {
+                    add_contents(ui)
+                }
+            })
         })
         .inner;
     let width = output.content_size.x - pad;
@@ -1760,6 +1912,140 @@ pub fn chip_scroll_row<R>(
     output
 }
 
+/// Paints edge fades and clickable left/right scroll buttons over a
+/// [`chip_scroll_row`] whenever chips overflow past either edge.
+pub fn chip_scroll_controls<R>(
+    ui: &mut Ui,
+    palette: &Palette,
+    locale: crate::i18n::Locale,
+    id_salt: &str,
+    row: &egui::scroll_area::ScrollAreaOutput<R>,
+    fade_width: f32,
+    [left_stop, right_stop]: [Stop; 2],
+) {
+    const BUTTON_SIZE: f32 = 22.0;
+    const BUTTON_INSET: f32 = 2.0;
+    const FADE_EXTRA: f32 = 12.0;
+
+    // A horizontal scroll area reports the remaining viewport height. Keep
+    // its arrows and fades on the chips, clear of the chats underneath.
+    let mut rect = row.inner_rect;
+    rect.set_height(rect.height().min(row.content_size.y));
+    let current = row.state.clamped_offset().x;
+    let max_offset = (row.content_size.x - rect.width()).max(0.0);
+    let can_left = current > 0.5;
+    let can_right = max_offset - current > 0.5;
+    let step = (rect.width() * 0.65).clamp(96.0, 180.0);
+    let left_id = chip_scroll_left_id(id_salt);
+    let right_id = chip_scroll_right_id(id_salt);
+
+    if can_left {
+        if !palette.vibrant() {
+            fade_left(ui, rect, fade_width + FADE_EXTRA, palette.panel);
+        }
+        let button_rect = Rect::from_min_size(
+            pos2(
+                rect.left() + BUTTON_INSET,
+                rect.center().y - BUTTON_SIZE * 0.5,
+            ),
+            vec2(BUTTON_SIZE, BUTTON_SIZE),
+        );
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(left_id, Some(button_rect)));
+        let label = crate::i18n::gettext(locale, "Scroll left");
+        let response =
+            chip_scroll_button(ui, palette, left_id, button_rect, Icon::ChevronLeft, &label)
+                .tab_stop(left_stop);
+        if response.clicked() {
+            let next = (current - step).max(0.0);
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(chip_scroll_target_id(id_salt), next));
+            ui.ctx().request_repaint();
+        }
+    } else {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp::<Option<Rect>>(left_id, None);
+        });
+    }
+
+    if can_right {
+        if !palette.vibrant() {
+            fade_right(ui, rect, fade_width + FADE_EXTRA, palette.panel);
+        }
+        let button_rect = Rect::from_min_size(
+            pos2(
+                rect.right() - BUTTON_SIZE - BUTTON_INSET,
+                rect.center().y - BUTTON_SIZE * 0.5,
+            ),
+            vec2(BUTTON_SIZE, BUTTON_SIZE),
+        );
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(right_id, Some(button_rect)));
+        let label = crate::i18n::gettext(locale, "Scroll right");
+        let response = chip_scroll_button(
+            ui,
+            palette,
+            right_id,
+            button_rect,
+            Icon::ChevronRight,
+            &label,
+        )
+        .tab_stop(right_stop);
+        if response.clicked() {
+            let next = (current + step).min(max_offset);
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(chip_scroll_target_id(id_salt), next));
+            ui.ctx().request_repaint();
+        }
+    } else {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp::<Option<Rect>>(right_id, None);
+        });
+    }
+}
+
+fn chip_scroll_button(
+    ui: &mut Ui,
+    palette: &Palette,
+    id: egui::Id,
+    rect: Rect,
+    icon: Icon,
+    label: &str,
+) -> egui::Response {
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    theme::reveal_focus(&response);
+    let fill = if response.is_pointer_button_down_on() {
+        palette.surface_active
+    } else if response.hovered() || response.has_focus() {
+        palette.surface_hover
+    } else {
+        palette.surface
+    };
+    let radius = CornerRadius::same((rect.height() * 0.5) as u8);
+    ui.painter().rect(
+        rect,
+        radius,
+        fill,
+        Stroke::new(1.0, palette.outline),
+        egui::StrokeKind::Inside,
+    );
+    theme::paint_icon(
+        ui,
+        icon,
+        rect,
+        13.0,
+        if response.hovered() || response.has_focus() {
+            palette.text
+        } else {
+            palette.secondary
+        },
+    );
+    response.bidi_hover_text(label)
+}
+
 /// How far the shadow of a bar or panel reaches over the content beside it.
 const SHADOW_REACH: f32 = 9.0;
 
@@ -1770,7 +2056,7 @@ pub fn paint_shadow_below(ui: &Ui, palette: &Palette, left: f32, right: f32, edg
     ui.painter().rect_filled(
         Rect::from_min_max(pos2(left, edge - 1.0), pos2(right, edge)),
         0.0,
-        palette.outline,
+        palette.hairline(),
     );
     let rect = Rect::from_min_max(pos2(left, edge), pos2(right, edge + SHADOW_REACH));
     ui.painter()
@@ -1792,7 +2078,7 @@ pub fn paint_edge_beside(ui: &Ui, palette: &Palette, panel: Rect, rtl: bool) {
     ui.painter().rect_filled(
         Rect::from_min_max(pos2(x - 1.0, panel.top()), pos2(x, panel.bottom())),
         0.0,
-        palette.outline,
+        palette.hairline(),
     );
 }
 
@@ -1845,6 +2131,8 @@ pub use fastframe_ui::paint::Side;
 
 /// Corner radius of a message bubble.
 pub const BUBBLE_RADIUS: u8 = 10;
+/// Corner radius of the WhatsApp theme's tailless bubbles.
+const PLAIN_BUBBLE_RADIUS: u8 = 8;
 /// How far a bubble's tail reaches out from its side, and down from its top.
 pub const TAIL_WIDTH: f32 = 8.0;
 const TAIL_HEIGHT: f32 = 11.0;
@@ -1892,8 +2180,19 @@ pub fn bubble_shape(
         let outline = messages_balloon(rect, tail, MESSAGES_SCALE);
         return egui::Shape::mesh(fill_outline(&outline, color, 1.0 / pixels_per_point));
     }
-    let corners = bubble_corners(tail);
+    let shape = palette.bubble_shape;
+    if shape != theme::BubbleShape::Classic {
+        return shaped_bubble(palette, rect, fill, tail, shape);
+    }
     let shadow = palette.bubble_shadow();
+    if palette.bubbles == theme::BubbleStyle::Plain {
+        let corners = CornerRadius::same(PLAIN_BUBBLE_RADIUS);
+        return egui::Shape::Vec(vec![
+            egui::Shape::Rect(shadow.as_shape(rect, corners)),
+            egui::Shape::rect_filled(rect, corners, fill),
+        ]);
+    }
+    let corners = bubble_corners(tail);
     let mut shapes = vec![egui::Shape::Rect(shadow.as_shape(rect, corners))];
     // The tail overlaps the bubble by a few points so no seam shows where
     // the two anti-aliased edges meet.
@@ -1943,10 +2242,69 @@ pub fn bubble_shape(
     egui::Shape::Vec(shapes)
 }
 
+/// A bubble in one of the tailless shapes Settings offers.
+fn shaped_bubble(
+    palette: &Palette,
+    rect: Rect,
+    fill: Color32,
+    tail: Option<Side>,
+    shape: theme::BubbleShape,
+) -> egui::Shape {
+    use theme::BubbleShape;
+    let corners = match shape {
+        BubbleShape::Soft => {
+            let mut corners = CornerRadius::same(18);
+            // The first of a run points at its sender with a tucked corner.
+            match tail {
+                Some(Side::Left) => corners.nw = 4,
+                Some(Side::Right) => corners.ne = 4,
+                None => {}
+            }
+            corners
+        }
+        BubbleShape::Pill => CornerRadius::from((rect.height() / 2.0).min(22.0)),
+        BubbleShape::Flat | BubbleShape::Classic => CornerRadius::same(BUBBLE_RADIUS),
+    };
+    let mut shapes = Vec::new();
+    if shape == BubbleShape::Soft {
+        let shadow = palette.bubble_shadow();
+        shapes.push(egui::Shape::Rect(shadow.as_shape(rect, corners)));
+        shapes.push(egui::Shape::rect_filled(
+            rect.translate(vec2(0.0, -theme::RAISED_EDGE)),
+            corners,
+            palette.raised_edge(fill),
+        ));
+    }
+    shapes.push(egui::Shape::rect_filled(rect, corners, fill));
+    egui::Shape::Vec(shapes)
+}
+
 pub use fastframe_ui::paint::{MESSAGES_TEXT_SIZE, messages_balloon};
 
 /// The size of a message's text in ZapFast, every theme alike.
 pub const MESSAGE_TEXT_SIZE: f32 = 14.5;
+
+thread_local! {
+    /// The chosen size of the text in message bubbles, in percent, for
+    /// [`bubble_text_size`]. Set each frame from Settings, on the thread
+    /// that draws, so windows drawn on other threads (tests) keep theirs.
+    static BUBBLE_TEXT_PERCENT: std::cell::Cell<u8> = const { std::cell::Cell::new(100) };
+}
+
+/// Sets the size of the text in message bubbles, in percent.
+pub fn set_bubble_text_percent(percent: u8) {
+    BUBBLE_TEXT_PERCENT.with(|cell| cell.set(percent.clamp(80, 120)));
+}
+
+/// The size of a message's text inside its bubble, as Settings scales it.
+pub fn bubble_text_size() -> f32 {
+    text_size_at(BUBBLE_TEXT_PERCENT.with(std::cell::Cell::get))
+}
+
+/// A bubble's text size at `percent` of the usual, held to 80–120%.
+fn text_size_at(percent: u8) -> f32 {
+    MESSAGE_TEXT_SIZE * f32::from(percent.clamp(80, 120)) / 100.0
+}
 /// How much larger than Messages' own a ZapFast balloon is drawn: its
 /// geometry keeps Apple's proportions to the text it holds.
 pub const MESSAGES_SCALE: f32 = MESSAGE_TEXT_SIZE / MESSAGES_TEXT_SIZE;
@@ -2123,15 +2481,24 @@ fn dotted_chip(
             } else {
                 (palette.surface, palette.surface_active)
             };
-            if response.hovered() {
-                ui.painter().rect_filled(rect, radius, hover);
+            if palette.borderless {
+                let fill = if response.hovered() {
+                    palette.surface_hover
+                } else {
+                    palette.surface
+                };
+                ui.painter().rect_filled(rect, radius, fill);
+            } else {
+                if response.hovered() {
+                    ui.painter().rect_filled(rect, radius, hover);
+                }
+                ui.painter().rect_stroke(
+                    rect,
+                    radius,
+                    Stroke::new(1.0, edge),
+                    egui::StrokeKind::Inside,
+                );
             }
-            ui.painter().rect_stroke(
-                rect,
-                radius,
-                Stroke::new(1.0, edge),
-                egui::StrokeKind::Inside,
-            );
         }
         if let Some(dot) = dot {
             ui.painter()
@@ -2178,8 +2545,55 @@ fn unread_chats_label(locale: crate::i18n::Locale, label: &str, count: usize) ->
     format!("{label}, {unread}")
 }
 
+/// Whether egui still holds `texture`, so painting it draws something.
+fn texture_alive(ctx: &egui::Context, texture: egui::TextureId) -> bool {
+    match texture {
+        egui::TextureId::Managed(_) => ctx.tex_manager().read().meta(texture).is_some(),
+        egui::TextureId::User(_) => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn bubble_text_scales_in_steps_between_80_and_120_percent() {
+        assert_eq!(text_size_at(100), MESSAGE_TEXT_SIZE);
+        assert!((text_size_at(80) - MESSAGE_TEXT_SIZE * 0.8).abs() < 1e-4);
+        assert!((text_size_at(120) - MESSAGE_TEXT_SIZE * 1.2).abs() < 1e-4);
+        // Out of range values are held to the ends.
+        assert_eq!(text_size_at(50), text_size_at(80));
+        assert_eq!(text_size_at(200), text_size_at(120));
+    }
+
+    /// A picture that failed to load is handed back once its file returns or
+    /// changes, and not before: a broken file is not reread every frame.
+    #[test]
+    fn a_failed_picture_is_read_again_once_its_file_is_back() {
+        let ctx = egui::Context::default();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("fixture.jpg");
+        note_failed_picture(&ctx, &path);
+        assert!(failed_pictures_back(&ctx).is_empty(), "still missing");
+        std::fs::write(&path, b"broken").unwrap();
+        assert_eq!(
+            failed_pictures_back(&ctx),
+            std::slice::from_ref(&path),
+            "back on disk"
+        );
+        assert!(failed_pictures_back(&ctx).is_empty(), "handed back once");
+        // Unreadable and unchanged: it waits for the file to change.
+        note_failed_picture(&ctx, &path);
+        assert!(failed_pictures_back(&ctx).is_empty());
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(failed_pictures_back(&ctx), [path], "rewritten");
+    }
     use super::*;
 
     /// A person known only by their number gets the person icon, never two
@@ -2252,6 +2666,106 @@ mod tests {
             .expect("an allocated texture")
             .resolution;
         assert_eq!(pixels, [64, 64], "decoded at the drawn size, rounded up");
+    }
+
+    /// A square picture of `side` pixels on disk.
+    fn picture_file(folder: &Path, name: &str, side: u32) -> PathBuf {
+        let path = folder.join(name);
+        image::RgbImage::from_pixel(side, side, image::Rgb([90, 120, 200]))
+            .save(&path)
+            .unwrap();
+        path
+    }
+
+    /// Draws one frame of an avatar `size` points wide, and says which file
+    /// it drew and whether the initials showed.
+    fn avatar_frame(
+        ctx: &egui::Context,
+        size: f32,
+        large: Option<&PathBuf>,
+        small: &Path,
+    ) -> (Option<PathBuf>, bool) {
+        let mut drawn = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(size));
+            drawn = ready_picture(ui, size, large.cloned(), Some(small.to_path_buf()));
+            let palette = Palette::dark();
+            paint_avatar(ui, &palette, rect, "Ada", "ada@example", drawn.as_deref());
+        });
+        output.textures_delta.clear();
+        let initials = output
+            .shapes
+            .iter()
+            .any(|shape| matches!(shape.shape, egui::Shape::Text(_)));
+        (drawn, initials)
+    }
+
+    /// Repeats `frame` until it answers true, for the decoding thread.
+    fn frames_until(mut frame: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !frame() {
+            assert!(std::time::Instant::now() < deadline, "never loaded");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A picture already on screen stays there while the same file decodes
+    /// at another size, across every frame until the target size is ready.
+    #[test]
+    fn a_loaded_picture_stays_while_another_size_decodes() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = picture_file(folder.path(), "ada.jpg", 640);
+        let ctx = egui::Context::default();
+        crate::bounded_image::install(&ctx);
+        frames_until(|| !avatar_frame(&ctx, 48.0, None, &path).1);
+        let target_uri = crate::bounded_image::scaled_uri(&path, Vec2::splat(96.0), 1.0);
+        frames_until(|| {
+            let (_, initials) = avatar_frame(&ctx, 96.0, None, &path);
+            assert!(!initials, "the initials flashed");
+            matches!(
+                egui::Image::new(target_uri.clone()).load_for_size(&ctx, Vec2::splat(96.0)),
+                Ok(egui::load::TexturePoll::Ready { .. })
+            )
+        });
+    }
+
+    /// When the full picture fails to decode, `ready_picture` falls back to
+    /// the small picture instead of flashing initials.
+    #[test]
+    fn a_corrupt_full_picture_falls_back_to_the_small_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let small = picture_file(folder.path(), "ada.jpg", 96);
+        let corrupt = folder.path().join("ada-full.jpg");
+        std::fs::write(&corrupt, b"not an image").unwrap();
+        let ctx = egui::Context::default();
+        crate::bounded_image::install(&ctx);
+        frames_until(|| !avatar_frame(&ctx, 160.0, None, &small).1);
+        frames_until(|| {
+            let (drawn, initials) = avatar_frame(&ctx, 160.0, Some(&corrupt), &small);
+            assert!(!initials, "the initials flashed");
+            drawn.as_ref() == Some(&small)
+                && ctx.data(|data| {
+                    data.get_temp::<FailedPictures>(failed_pictures_id())
+                        .is_some_and(|failed| failed.0.contains_key(&corrupt))
+                })
+        });
+    }
+
+    /// The large picture replaces the small one without the initials showing
+    /// in between, as when a person's details first open.
+    #[test]
+    fn a_large_picture_replaces_the_small_one_without_initials() {
+        let folder = tempfile::tempdir().unwrap();
+        let small = picture_file(folder.path(), "ada.jpg", 96);
+        let full = picture_file(folder.path(), "ada-full.jpg", 640);
+        let ctx = egui::Context::default();
+        crate::bounded_image::install(&ctx);
+        frames_until(|| !avatar_frame(&ctx, 160.0, None, &small).1);
+        frames_until(|| {
+            let (drawn, initials) = avatar_frame(&ctx, 160.0, Some(&full), &small);
+            assert!(!initials, "the initials flashed");
+            drawn.as_ref() == Some(&full)
+        });
     }
 
     /// A menu open over a button, with a row for each of `labels` (one
@@ -2918,6 +3432,29 @@ mod tests {
                 .iter()
                 .any(|shape| matches!(shape, egui::Shape::Path(_)))
         );
+    }
+
+    /// The WhatsApp theme's bubbles are a shadow and a radius-8 fill, with no
+    /// tail on any side.
+    #[test]
+    fn plain_bubbles_have_no_tail() {
+        let rect = Rect::from_min_size(pos2(100.0, 50.0), vec2(200.0, 40.0));
+        for palette in [Palette::whatsapp(), Palette::whatsapp_light()] {
+            for tail in [None, Some(Side::Left), Some(Side::Right)] {
+                let egui::Shape::Vec(shapes) =
+                    bubble_shape(&palette, rect, palette.bubble_out, tail, 2.0, SCREEN)
+                else {
+                    panic!("a bubble is a list of shapes");
+                };
+                let [egui::Shape::Rect(_shadow), egui::Shape::Rect(fill)] = shapes.as_slice()
+                else {
+                    panic!("a plain bubble is its shadow and its fill: {shapes:?}");
+                };
+                assert_eq!(fill.rect, rect);
+                assert_eq!(fill.corner_radius, CornerRadius::same(8));
+                assert_eq!(fill.fill, palette.bubble_out);
+            }
+        }
     }
 
     /// WhatsApp's bubbles are drawn exactly as before the Messages balloon

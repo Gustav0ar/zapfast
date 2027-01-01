@@ -58,6 +58,15 @@ message offers the download again, without a restart.
 A download is reported as complete only after its local path is recorded in
 the archive. If that write fails, the attachment shows a failure instead;
 the downloaded file is kept in its destination.
+
+Downloaded photos, videos, stickers, and documents can be dragged from their
+message into another application or folder on Windows, macOS, and Linux
+(X11 and Wayland). A drag offers a copy of the saved file, never a move or a
+new download. The receiving application decides whether it accepts files.
+Cancel with Escape, or use **Save as** if the destination does not accept a
+drop. Attachments hidden behind the app lock or a closed locked-chat folder
+cannot start a drag.
+
 **Settings > Files > Storage used** shows how much space the account on screen
 has in its media cache, split into images, videos and GIFs, stickers, and other
 files. **Clear…** there deletes that account's cached attachments after asking:
@@ -109,6 +118,10 @@ anything and says why in its log. If `accounts/1/` already holds a linked
 session, ZapFast uses it and leaves any older files beside it alone; an older
 ZapFast still installed can leave such files.
 
+An update can add an index to the message archive. The first start after it
+builds the index before showing the chat list, which can take a few seconds
+with a very large archive. This happens once.
+
 On Linux and macOS, ZapFast restricts its configuration, state, and cache
 directories to your user (`0700`) and stops at startup if it cannot. Windows
 uses the permissions inherited from your user profile.
@@ -152,7 +165,7 @@ name or description, in the interface language or in English.
 
 **Appearance**
 
-- **Theme**: dark, light, follow the system, Messages, or a local JSON
+- **Theme**: dark, light, follow the system, Messages, WhatsApp, or a local JSON
   palette from the themes folder. See [Making a theme]({{ '/themes/' | relative_url }}).
   **Messages** follows the system's light or dark appearance in macOS's
   greys, with bubbles shaped, spaced and coloured as Messages on the Mac
@@ -167,10 +180,17 @@ name or description, in the interface language or in English.
   the window is opaque in the theme's colours; it turns translucent from
   the next window. On macOS, changing between an opaque and translucent
   theme replaces the window while keeping the current chat and connection.
+  **WhatsApp** follows the system's light or dark appearance in WhatsApp
+  Desktop's current neutral greys and green, with plain rounded bubbles that
+  carry no tail.
 - **Wallpaper**: WhatsApp's light and dark chat wallpaper colours, with or
   without doodles. With a picture of your own, a reopened window shows the
   colour until the picture loads, and keeps it if the file cannot be read.
 - **Zoom**: interface scale, also `Ctrl+Plus`, `Ctrl+Minus` and `Ctrl+0`.
+  This setting is the only source of the interface zoom: a zoom applied
+  from outside it (egui's own shortcut or gesture, or one inherited from
+  the window) is reset to the setting on the next frame, and the reset is
+  logged.
 - **Language**: the interface language, or **Auto** to follow the system.
   Brazilian Portuguese, European Portuguese, German, Spanish, Italian, French,
   Russian, Ukrainian, Simplified Chinese, Traditional Chinese, Turkish,
@@ -198,11 +218,23 @@ name or description, in the interface language or in English.
 
 **Chats**
 
+- **Play stickers and GIFs automatically**: on by default; when off, they move
+  only under the pointer.
 - **Enter sends**: when off, Enter adds a line and `Ctrl+Enter` (Command+Enter
   on macOS) sends.
+- **Capitalize messages** is off by default. When you send a new text message,
+  it uppercases the initial letter, including inside bold, italic or strikethrough
+  text. Messages starting with an emoji, a link, an email address, a mention or
+  code stay as typed. Edits and attachment captions are unchanged.
+- **Keyboard hints**: off by default. When on, Escape leaves the message field
+  or search box you are typing in, and `F` labels everything you can click;
+  typing a label clicks it. See [Keyboard hints](/using-zapfast/#keyboard-hints).
 - **Download files automatically**: attachments up to 64 MiB download as they
   come into view. When off, click one to download it. Visible stickers still
   download automatically. Larger attachments download only when clicked.
+  Downloaded PDFs open in ZapFast's native viewer; PDFs over 64 MiB, over 2,000
+  pages, password-protected, too complex, or unsupported can be opened in
+  another app.
 - **Fetch older history**: off by default, and set for
   each number. When on, ZapFast asks the phone for older messages without you
   scrolling: the open chat first, then pinned chats and the ten most recently
@@ -219,7 +251,9 @@ name or description, in the interface language or in English.
   A matched background reply resets that chat's timeout count, even if late.
   Requests that cannot be sent still back off the whole account. Pages fetched
   this way go into the archive without moving the view. A chat the phone says
-  has nothing older is not asked again. When off, ZapFast does not ask the
+  has nothing older is not asked again. A brand-new empty chat created locally
+  with no activity yet is not asked either, until messages or synced activity
+  arrive. When off, ZapFast does not ask the
   phone for older messages on its own: opening a chat stays quiet (an iPhone
   shows a "Finished syncing" notification for each request). It still asks
   when you scroll to the top of a chat, click **Load older messages from your
@@ -433,7 +467,10 @@ opens the other.
 
 With **Check for updates** on, ZapFast asks GitHub once a day for a newer
 release. **Update** in the banner downloads and verifies it, and **Restart to
-update** installs it when convenient. Downloads are checked against the
+update** installs it when convenient. The banner is a notice, not a demand: the
+cross beside **Update** closes it, and it stays closed for that version. The
+update itself stays in **Settings**, and a newer release brings the banner
+back. Downloads are checked against the
 release's SHA-256 checksums, whose manifest must carry a valid Ed25519
 publisher signature; a missing or invalid signature stops the update. The
 updater keeps a backup and restores it if the new version cannot start.

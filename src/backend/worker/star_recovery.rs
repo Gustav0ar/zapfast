@@ -1,4 +1,4 @@
-//! Stars made before ZapFast followed them.
+//! Stars and status mutes made before ZapFast followed them.
 //!
 //! A star lives in the phone's RegularHigh app-state collection, and an
 //! incremental sync brings only what changed since the last one. Stars made
@@ -11,8 +11,9 @@
 
 use super::*;
 
-/// Archive marker: the phone's stars were replayed.
-pub(super) const STARS_RECOVERED: &str = "stars_recovered_v1";
+/// Version 1 consumed status mutes without saving them. Both come from
+/// RegularHigh, so one replay recovers both for existing links.
+pub(super) const STARS_RECOVERED: &str = "stars_recovered_v2";
 
 impl Worker {
     /// Replays the phone's stars once, so stars made before ZapFast followed
@@ -28,8 +29,12 @@ impl Worker {
             return;
         };
         self.stars_recovering = true;
-        log::info!("reading starred messages from the phone");
-        let commands = self.commands.clone();
+        self.status_mute_replay_failed = false;
+        log::info!("reading starred messages and status mutes from the phone");
+        // Queue completion behind the replayed changes, so we never persist
+        // the marker before processing the status mutes.
+        let sender = self.wa_sender.clone();
+        let generation = self.privacy_generation;
         tokio::spawn(async move {
             use whatsapp_rust::WAPatchName;
             let complete = match client
@@ -41,26 +46,30 @@ impl Worker {
             {
                 Ok(report) => report.synced.contains(&WAPatchName::RegularHigh),
                 Err(error) => {
-                    log::warn!("could not read starred messages from the phone: {error}");
+                    log::warn!(
+                        "could not read starred messages and status mutes from the phone: {error}"
+                    );
                     false
                 }
             };
-            let _ = commands.send(Command::StarsRecovered { complete });
+            let _ = sender.send(RuntimeEvent::StarsRecovered {
+                generation,
+                complete,
+            });
         });
     }
 
     /// The one-time star replay finished, or waits for the next connection.
     pub(super) fn stars_recovered(&mut self, complete: bool) {
         self.stars_recovering = false;
-        if !complete {
-            log::warn!(
-                "starred messages from the phone not read yet; retrying on the next connection"
-            );
+        if !complete || self.status_mute_replay_failed {
+            log::warn!("stars and status mutes not read yet; retrying on the next connection");
             return;
         }
-        self.stars_recovered = true;
         if let Err(error) = self.archive.set_meta(STARS_RECOVERED, "complete") {
-            log::warn!("could not record the star replay: {error}");
+            log::warn!("could not record the star and status mute replay: {error}");
+        } else {
+            self.stars_recovered = true;
         }
         // Replayed stars were filed one by one; the list shows them all now.
         self.emit_starred();
@@ -71,6 +80,57 @@ impl Worker {
 mod tests {
     use super::super::receipt_tests::{PEER, worker};
     use super::*;
+
+    #[tokio::test]
+    async fn status_mutes_retry_after_a_rolled_back_replay_batch() {
+        let (mut worker, _events, _inbox, mut waiting) = worker();
+        worker.stars_recovered = false;
+        worker.stars_recovering = true;
+        let batched = worker.open_batch();
+        worker
+            .archive
+            .set_status_muted("owner", PEER, true, Some(100), true)
+            .unwrap();
+        worker.archive.execute_for_tests("ROLLBACK");
+        worker.close_batch(batched);
+        worker
+            .runtime_events(
+                RuntimeEvent::StarsRecovered {
+                    generation: worker.privacy_generation,
+                    complete: true,
+                },
+                &mut waiting,
+            )
+            .await;
+        assert!(!worker.stars_recovered && !worker.stars_recovering);
+        assert_eq!(worker.archive.meta(STARS_RECOVERED).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn status_mutes_need_a_committed_recovery_marker() {
+        let (mut worker, _events, _inbox, mut waiting) = worker();
+        worker.stars_recovered = false;
+        worker.stars_recovering = true;
+        // The marker insert succeeds inside a batch, but its commit fails.
+        worker.archive.execute_for_tests(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_marker AFTER INSERT ON meta
+             BEGIN INSERT INTO child VALUES (1); END;",
+        );
+        worker
+            .runtime_events(
+                RuntimeEvent::StarsRecovered {
+                    generation: worker.privacy_generation,
+                    complete: true,
+                },
+                &mut waiting,
+            )
+            .await;
+        assert!(!worker.stars_recovered && !worker.stars_recovering);
+        assert_eq!(worker.archive.meta(STARS_RECOVERED).unwrap(), None);
+    }
 
     #[test]
     fn the_snapshot_replay_brings_stars_made_before_they_were_followed() {

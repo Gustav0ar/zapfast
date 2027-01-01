@@ -1,7 +1,8 @@
 //! Window layout: panels, overlays, keyboard shortcuts.
 
 pub mod accounts;
-mod attachment_preview;
+pub(crate) mod anim;
+pub(crate) mod attachment_preview;
 mod blocking;
 pub mod call;
 pub mod calls;
@@ -11,7 +12,9 @@ pub mod communities;
 pub mod conversation;
 pub mod dialogs;
 pub(crate) mod focus;
+pub(crate) mod format_bar;
 mod glass;
+pub mod hints;
 pub mod image_editor;
 pub mod image_preview;
 pub mod info;
@@ -28,8 +31,10 @@ pub(crate) mod mirror;
 pub mod new_group;
 pub(crate) mod overlay;
 pub mod pane;
+pub mod pdf_preview;
 pub mod picker;
 pub mod polls;
+pub mod quick_switcher;
 pub mod rail;
 pub mod settings;
 pub mod update;
@@ -54,6 +59,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // when it is on the left.
     fastframe_titlebar::set_mirrored(ctx, app.locale.rtl());
     track_keyboard_focus(ctx);
+    widgets::set_bubble_text_percent(app.settings.bubble_text_percent);
     info::release_thumbnails(app, ctx);
     picker::release_gif_animations(app, ctx);
     // The message list sets it again when it is drawn with focus.
@@ -61,6 +67,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // Locked, nothing else is drawn: no chat list, no messages, no dialogs,
     // no toasts, and no shortcut reaches them.
     if app.app_lock.is_locked() {
+        if hints::active(ctx) {
+            hints::cancel(ctx);
+        }
         titlebar_strip(app, ui);
         lock::show(app, ui);
         focus_ring(app, ctx);
@@ -73,11 +82,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let main_navigation = app.is_linked()
         && app.chat_view()
         && app.dialog.is_none()
+        && !app.quick_switcher.open
         && !app.show_update
         && app.picker.is_none()
         && app.reaction_target.is_none()
         && app.recording.is_none()
         && app.image_preview.is_none()
+        && app.pdf_preview.is_none()
         && app.picture_edit.is_none()
         && app.camera.is_none()
         && app.sticker_view.is_none()
@@ -95,6 +106,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 || app.group_name_edit.is_some()
                 || app.group_description_edit.is_some()))
         && !egui::Popup::is_any_open(ctx);
+    if main_navigation && app.current_chat().is_some() && ctx.input_mut(keys::take_label_shortcut) {
+        app.open_label_menu = app.open_chat.clone();
+    }
     focus::begin(ctx, main_navigation);
     // The open chat's composer records its rect again below, if there is one.
     ctx.data_mut(|data| data.remove::<egui::Rect>(composer_rect_id()));
@@ -117,6 +131,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         update::show(app, ctx);
         toasts(app, ctx);
         focus_ring(app, ctx);
+        hints::paint(ctx, &app.palette);
         announce(app, ctx);
         window_chrome(app, ui);
         return;
@@ -136,19 +151,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         None => main_view(app, ui, list_only),
     }
     slide_shield(ctx, narrow, slide.is_some());
+    // A hidden header must not leave the shortcut queued for a later frame.
+    app.open_label_menu = None;
     focus::finish(ctx, main_navigation);
     update::show(app, ctx);
     picker::show(app, ctx);
     dialogs::show(app, ctx);
     image_preview::show(app, ctx);
+    pdf_preview::show(app, ctx);
     image_preview::show_sticker(app, ctx);
     call::show(app, ctx);
     image_editor::show(app, ctx);
     viewfinder::show(app, ctx);
+    quick_switcher::show(app, ctx);
     overlay::finish(ctx);
     drop_target(app, ctx);
     toasts(app, ctx);
     focus_ring(app, ctx);
+    hints::paint(ctx, &app.palette);
     announce(app, ctx);
     window_chrome(app, ui);
 }
@@ -224,6 +244,16 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                 ui,
                 egui::Rect::from_min_size(top.min, vec2(top.width(), theme::TOP_BAR_HEIGHT)),
             );
+            // A page or chat that comes on screen fades in from part way,
+            // so the switch reads as one without a flash of the panel.
+            let shown = (format!("{:?}", app.page), app.open_chat.clone());
+            let switched = anim::on_change(
+                ui.ctx(),
+                egui::Id::unique("page-switch"),
+                &shown,
+                anim::SWITCH,
+            );
+            ui.multiply_opacity(0.3 + 0.7 * switched);
             match app.page {
                 Page::Settings => settings::show(app, ui),
                 Page::Chats => conversation::show(app, ui),
@@ -388,7 +418,7 @@ fn central_frame(app: &App) -> Frame {
         } else {
             egui::Color32::from_rgba_unmultiplied(10, 10, 10, 32)
         };
-        Stroke::new(1.0, color)
+        app.palette.decor(Stroke::new(1.0, color))
     } else {
         Stroke::NONE
     };
@@ -419,12 +449,13 @@ fn central_frame(app: &App) -> Frame {
 /// update screen, a picker, a reaction, a recording, a message selection, or
 /// a menu.
 fn history_buttons(app: &mut App, ctx: &egui::Context) {
-    if app.image_preview.is_some()
+    if app.quick_switcher.open
         || app.picture_edit.is_some()
         || app.camera.is_some()
         || app.sticker_view.is_some()
-        // The call screen covers the chats.
         || (app.call.is_some() && !app.call_surface_hidden)
+        || app.image_preview.is_some()
+        || app.pdf_preview.is_some()
         || app.dialog.is_some()
         || app.show_update
         || app.picker.is_some()
@@ -543,7 +574,9 @@ fn focus_ring(app: &App, ctx: &egui::Context) {
     if custom.is_none() && list_nav::is_outline_only(ctx, response.id) {
         return;
     }
-    if !keyboard && !ctx.text_edit_focused() {
+    // A borderless palette rings only what the keyboard reached; a field
+    // shows it is active by its caret.
+    if !keyboard && (!ctx.text_edit_focused() || app.palette.borderless) {
         return;
     }
     let rect = custom.map_or(response.rect, |outline| outline.rect);
@@ -593,7 +626,7 @@ fn drop_target(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             Frame::new()
                 .fill(palette.overlay)
-                .stroke(Stroke::new(2.0, palette.accent))
+                .stroke(palette.decor(Stroke::new(2.0, palette.accent)))
                 .corner_radius(CornerRadius::same(theme::RADIUS + 4))
                 .inner_margin(Margin::symmetric(28, 20))
                 .show(ui, |ui| {
@@ -629,7 +662,7 @@ fn banner(app: &mut App, ui: &mut egui::Ui) {
             false,
             None,
         ),
-        LinkStatus::Connected if update.is_some() => {
+        LinkStatus::Connected if app.update_banner_shows() => {
             let update = update.as_ref().expect("checked above");
             (
                 Icon::Info,
@@ -703,6 +736,20 @@ fn banner(app: &mut App, ui: &mut egui::Ui) {
                     ui.with_layout(mirror::from_end(ui, egui::Align::Center), |ui| {
                         ui.add_space(end);
                         if download.is_some() {
+                            // The banner is a notice, not a demand: it can be
+                            // closed, and stays closed for that version.
+                            if theme::icon_button(
+                                ui,
+                                Icon::X,
+                                16.0,
+                                palette.secondary,
+                                palette.text,
+                                &crate::i18n::gettext(app.locale, "Dismiss this update"),
+                            )
+                            .clicked()
+                            {
+                                app.actions.push(Action::DismissUpdate);
+                            }
                             if theme::soft_button(
                                 ui,
                                 &palette,
@@ -791,7 +838,7 @@ fn toasts(app: &mut App, ctx: &egui::Context) {
                 ui.set_opacity(alpha);
                 Frame::new()
                     .fill(palette.overlay)
-                    .stroke(Stroke::new(1.0, palette.outline))
+                    .stroke(palette.edge())
                     .corner_radius(CornerRadius::same(theme::RADIUS))
                     .inner_margin(Margin::symmetric(14, 10))
                     .shadow(palette.float_shadow())
@@ -961,7 +1008,7 @@ fn title_strip(app: &App, ui: &mut egui::Ui) {
                     egui::pos2(rect.right(), rect.bottom()),
                 ),
                 0.0,
-                palette.outline,
+                palette.hairline(),
             );
         });
 }
@@ -1312,6 +1359,8 @@ mod idle_tests {
         inert(&mut app, "a sticker");
         app.sticker_view = None;
         app.call = Some(crate::calls::CallUpdate {
+            peer_screen: false,
+            sharing_screen: false,
             generation: 1,
             chat: "1@s.whatsapp.net".into(),
             direction: crate::model::CallDirection::Outgoing,

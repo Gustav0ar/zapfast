@@ -1584,9 +1584,9 @@ fn prepare_sticker(source: &Path, file: &Path, saved: &Path) -> Result<PreparedS
 /// Prepares a sticker off the worker, then waits for the sticker picked
 /// before it to be filed, so bubbles show in click order.
 async fn prepare_in_order(
+    saved: PathBuf,
     path: PathBuf,
     file: PathBuf,
-    saved: PathBuf,
     filed_before: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<PreparedSticker, String> {
     let sticker = tokio::task::spawn_blocking(move || prepare_sticker(&path, &file, &saved))
@@ -1634,7 +1634,7 @@ impl Worker {
         let saved = self.dirs.saved_sticker_dir();
         let commands = self.commands.clone();
         tokio::spawn(async move {
-            let sticker = prepare_in_order(path, file, saved, filed_before).await;
+            let sticker = prepare_in_order(saved, path, file, filed_before).await;
             let _ = commands.send(Command::StickerFiled { pick, sticker });
             drop(filed);
         });
@@ -1702,9 +1702,9 @@ impl Worker {
                     turn: Some(turn),
                 },
                 Err(error) => Command::StickerUploadFailed {
+                    turn,
                     chat: row.chat,
                     id: row.id,
-                    turn,
                     error,
                 },
             });
@@ -1809,7 +1809,7 @@ impl Worker {
             thumbnail: None,
         };
         if !self.store_message(row.clone(), Some(message.encode_to_vec()), None) {
-            return Err("The message could not be saved".to_owned());
+            return Err("The message could not be saved".into());
         }
         Ok((row, message))
     }
@@ -1852,10 +1852,7 @@ async fn upload_sticker(
     mut message: wa::Message,
     sound: Option<super::super::sticker_store::SavedSound>,
 ) -> Result<wa::Message, String> {
-    let upload = client
-        .upload(bytes, MediaType::Sticker, UploadOptions::default())
-        .await
-        .map_err(|error| error.to_string())?;
+    let upload = upload_bytes(client, &bytes, MediaType::Sticker).await?;
     let sticker = message
         .sticker_message
         .as_option_mut()
@@ -1868,10 +1865,7 @@ async fn upload_sticker(
     sticker.file_length = Some(upload.file_length);
     sticker.media_key_timestamp = Some(upload.media_key_timestamp);
     if let Some(sound) = sound {
-        let audio_upload = client
-            .upload(sound.bytes, MediaType::Audio, UploadOptions::default())
-            .await
-            .map_err(|error| error.to_string())?;
+        let audio_upload = upload_bytes(client, &sound.bytes, MediaType::Audio).await?;
         let mut options = AudioOptions::default().with_mimetype(sound.mime);
         if let Some(seconds) = sound.seconds {
             options = options.with_duration_seconds(seconds);
@@ -1882,6 +1876,24 @@ async fn upload_sticker(
         attach_sticker_audio(&mut message, audio);
     }
     Ok(message)
+}
+
+/// Attaches a favorite's sound to its sticker message, wrapped as WhatsApp
+/// sends an audio sticker.
+fn attach_sticker_audio(message: &mut wa::Message, audio: Option<wa::message::AudioMessage>) {
+    let Some(audio) = audio else {
+        return;
+    };
+    let Some(sticker) = message.sticker_message.as_option_mut() else {
+        return;
+    };
+    sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+        audio,
+    )));
+    let inner = std::mem::take(message);
+    let mut wrapper = wa::message::FutureProofMessage::default();
+    wrapper.message = MessageField::some(inner);
+    message.audio_sticker_message = MessageField::some(wrapper);
 }
 
 #[cfg(test)]
@@ -2113,9 +2125,9 @@ mod tests {
         let source = prepared_sticker(&worker).file;
         let (a_filed, filed_before) = tokio::sync::oneshot::channel::<()>();
         let b = tokio::spawn(prepare_in_order(
+            worker.dirs.saved_sticker_dir(),
             source,
             worker.dirs.media_cache_dir().join("b.webp"),
-            worker.dirs.saved_sticker_dir(),
             Some(filed_before),
         ));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2472,6 +2484,7 @@ mod tests {
         for (id, expected) in [("1", 0), ("2", 1)] {
             worker
                 .handle_command(Command::Downloaded {
+                    preview: None,
                     card: None,
                     chat: chat.clone(),
                     id: id.into(),
@@ -2657,6 +2670,7 @@ mod tests {
         worker.sticker_downloads = [(chat.clone(), "s3".to_owned())].into();
         worker
             .handle_command(Command::Downloaded {
+                preview: None,
                 card: None,
                 chat: chat.clone(),
                 id: "s3".into(),
@@ -2687,6 +2701,7 @@ mod tests {
         worker.sticker_downloads = [(chat.clone(), "s1".to_owned())].into();
         worker
             .handle_command(Command::Downloaded {
+                preview: None,
                 card: None,
                 chat: chat.clone(),
                 id: "s1".into(),
@@ -2716,6 +2731,7 @@ mod tests {
         worker.sticker_downloads = [(chat.clone(), "s1".to_owned())].into();
         worker
             .handle_command(Command::Downloaded {
+                preview: None,
                 card: None,
                 chat: chat.clone(),
                 id: "s1".into(),
@@ -2816,6 +2832,7 @@ mod tests {
             .await;
         worker
             .handle_command(Command::Downloaded {
+                preview: None,
                 card: None,
                 chat: chat.clone(),
                 id: "s1".into(),
@@ -2853,6 +2870,7 @@ mod tests {
             .await;
         worker
             .handle_command(Command::Downloaded {
+                preview: None,
                 card: None,
                 chat: chat.clone(),
                 id: "s1".into(),
@@ -2870,6 +2888,7 @@ mod tests {
         std::fs::write(&file, b"webp").unwrap();
         worker
             .handle_command(Command::Downloaded {
+                preview: None,
                 card: None,
                 chat: chat.clone(),
                 id: "s1".into(),
@@ -2898,6 +2917,7 @@ mod tests {
             events.try_iter().for_each(drop);
             worker
                 .handle_command(Command::Downloaded {
+                    preview: None,
                     card: None,
                     chat,
                     id,
@@ -4070,6 +4090,8 @@ mod tests {
         let mut context = wa::ContextInfo::default();
         context.stanza_id = Some("quoted".into());
         let quote = Quoted {
+            announcement_reply: false,
+            announcement_parent: None,
             chat: None,
             id: "quoted".into(),
             sender: String::new(),

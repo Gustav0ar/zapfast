@@ -9,9 +9,103 @@ pub const SIDE: u32 = 512;
 /// WhatsApp rejects still stickers larger than this.
 const LIMIT: usize = 100 * 1024;
 
+/// Only the selected local video can be read. Cap duration, frame rate, size and runtime.
+pub fn animated(
+    path: &std::path::Path,
+    dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    use std::process::{Command, Stdio};
+    let format = match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mp4" | "mov" => "mov",
+        "webm" => "matroska",
+        "gif" => "gif",
+        _ => return Err("Choose an MP4, MOV, WebM or GIF".into()),
+    };
+    let work = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let output = work.path().join("sticker.webp");
+    for (fps, quality) in [(12, "65"), (8, "35"), (5, "20")] {
+        let filter = format!(
+            "fps={fps},scale=512:512:force_original_aspect_ratio=decrease,format=yuva420p,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0"
+        );
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                format,
+                "-i",
+            ])
+            .arg(path)
+            .args([
+                "-t",
+                "3",
+                "-an",
+                "-vf",
+                &filter,
+                "-c:v",
+                "libwebp_anim",
+                "-loop",
+                "0",
+                "-quality",
+                quality,
+                "-fs",
+                "524288",
+            ])
+            .arg(&output)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "Animated stickers require FFmpeg".to_owned())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return Err("Could not decode this video or GIF".into()),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(40))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Sticker conversion timed out".into());
+                }
+            }
+        }
+        let bytes = std::fs::read(&output).map_err(|e| e.to_string())?;
+        if bytes.len() > 500 * 1024 {
+            continue;
+        }
+        if !image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes))
+            .is_ok_and(|d| d.has_animation())
+        {
+            return Err("Choose a clip with more than one frame".into());
+        }
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let dest = dir.join(format!(
+            "{}.webp",
+            super::sticker_store::content_hash(&bytes)
+        ));
+        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut temp, &bytes).map_err(|e| e.to_string())?;
+        temp.persist(&dest).map_err(|e| e.to_string())?;
+        return Ok(dest);
+    }
+    Err("Choose a shorter clip for a sticker under 500 KB".into())
+}
+
 /// A picture's size and whether it has any transparent pixel.
 pub fn inspect(bytes: &[u8]) -> Result<(u32, u32, bool), String> {
-    let picture = image::load_from_memory(bytes)
+    let picture = crate::bounded_image::decode_photo(bytes)
         .map_err(|error| format!("This picture could not be read: {error}"))?;
     let transparent =
         picture.color().has_alpha() && picture.to_rgba8().pixels().any(|pixel| pixel[3] < 255);
@@ -25,7 +119,7 @@ pub fn make(
     transparent: bool,
     emojis: &[String],
 ) -> Result<Vec<u8>, String> {
-    let picture = image::load_from_memory(bytes)
+    let picture = crate::bounded_image::decode_photo(bytes)
         .map_err(|error| format!("This picture could not be read: {error}"))?
         .to_rgba8();
     let crop = crop.clamped(picture.width(), picture.height());
@@ -99,6 +193,21 @@ fn encode_at(sticker: &image::RgbaImage, quality: f32) -> Result<Vec<u8>, String
 mod tests {
     use super::*;
 
+    /// The crop is chosen on the picture as the dialog shows it, upright.
+    #[test]
+    fn a_sideways_photo_makes_an_upright_sticker() {
+        let photo = crate::bounded_image::sideways_jpeg();
+        assert_eq!(inspect(&photo), Ok((20, 40, false)));
+        let middle = StickerCrop {
+            x: 0,
+            y: 10,
+            side: 20,
+        };
+        let sticker = make(&photo, middle, false, &[]).expect("made");
+        let sticker = image::load_from_memory(&sticker).expect("decodes");
+        assert!(crate::bounded_image::is_upright(&sticker));
+    }
+
     fn png(width: u32, height: u32, see_through: bool) -> Vec<u8> {
         use image::ImageEncoder;
         let picture = image::RgbaImage::from_fn(width, height, |x, _| {
@@ -110,6 +219,38 @@ mod tests {
             .write_image(&picture, width, height, image::ExtendedColorType::Rgba8)
             .expect("encodes");
         bytes
+    }
+
+    #[test]
+    fn a_gif_becomes_a_looping_sticker_within_the_size_limit() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("clip.gif");
+        let mut encoder =
+            image::codecs::gif::GifEncoder::new(std::fs::File::create(&file).unwrap());
+        for c in [0, 120, 240] {
+            encoder
+                .encode_frame(image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(100, 60, image::Rgba([c, 10, 10, 255])),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(200, 1),
+                ))
+                .unwrap();
+        }
+        drop(encoder);
+        let output = super::animated(&file, temp.path()).unwrap();
+        let bytes = std::fs::read(output).unwrap();
+        assert!(bytes.len() <= 500 * 1024);
+        let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)).unwrap();
+        assert!(decoder.has_animation());
+        assert_eq!(image::ImageDecoder::dimensions(&decoder), (512, 512));
     }
 
     #[test]

@@ -58,7 +58,15 @@ The packaged desktop entry is `packaging/applications/zapfast.desktop`;
 ## Link with your phone
 
 On first launch, ZapFast follows your system appearance. Choose another theme
-in **Settings > Appearance**; ZapFast remembers your choice.
+in **Settings > Appearance**. ZapFast remembers your choice. **AMOLED** has
+a true black background, wider chat rows and roomier message bubbles.
+In this theme, **Accent colour** sets the colour of buttons, highlights
+and your outgoing bubbles. Choose a preset or use the last dot to pick a
+colour or enter a hex code.
+
+**Bubble shape** offers Classic, Soft, Flat and Pill. The Messages theme
+keeps its own balloons. **Message text size** scales the text inside
+bubbles from 80% to 120% in steps of 10%.
 
 ZapFast links as a companion device, like WhatsApp Web. Start it and either:
 
@@ -95,13 +103,20 @@ leave the list. `Ctrl+1` to `Ctrl+9` and
 `Alt+Up`/`Alt+Down` move through its rows the same way. **Back**, Escape, or
 any other rail button but Settings leaves the list.
 
+The **Groups** button in the rail appears when you have a group outside
+Archived and Locked chats. It shows the unread group count. Selecting it
+clears global search and lists those groups. Choose **Chats** to see all
+chats again. Escape closes an open chat first, then leaves Groups. Other
+rail buttons open their own destinations and clear the Groups filter.
+
 ## Message history
 
 After linking, the phone sends recent history. The chat list appears within
 seconds, and messages can take a few minutes to finish loading. ZapFast stores
 new messages in its own archive. When you scroll past the stored history,
 ZapFast asks your phone for older messages. The phone must be online. If it
-does not answer, ZapFast says so, and takes the warning back once it does. When an
+does not answer, ZapFast says so, and takes the warning back once the phone
+sends the messages. When an
 older page arrives, the message you are reading stays where it is, so you can
 keep scrolling up from the same spot.
 

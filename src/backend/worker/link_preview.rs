@@ -2,13 +2,140 @@
 //! refuse hosts that point at the reader's own machine or network.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::BaseMessage as _;
 use crate::model::{ComposedPreview, LinkPreview};
+use whatsapp_rust::download::{DownloadParams, MediaType};
+use whatsapp_rust::prelude::wa;
+use whatsapp_rust::waproto::protobuf::Message as _;
 
-const USER_AGENT: &str = concat!("ZapFast/", env!("CARGO_PKG_VERSION"));
+impl super::Worker {
+    /// Recover preview metadata from retained protobufs without rederiving
+    /// other message kinds or overwriting edited text and downloaded files.
+    pub(super) fn backfill_link_previews(&mut self) {
+        const KEY: &str = "link_preview_images_v1";
+        if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
+            return;
+        }
+        let mut complete = true;
+        let mut after = 0;
+        loop {
+            let Ok(rows) = self.archive.link_previews_with_raw(after) else {
+                return;
+            };
+            if rows.is_empty() {
+                break;
+            }
+            if self.archive.begin_batch().is_err() {
+                return;
+            }
+            for crate::archive::RawMessage {
+                rowid,
+                chat,
+                id,
+                raw,
+            } in rows
+            {
+                after = rowid;
+                let Some(raw) = raw else {
+                    continue;
+                };
+                let Ok(raw) = wa::Message::decode_from_slice(&raw) else {
+                    continue;
+                };
+                if !raw.base_message().extended_text_message.is_set() {
+                    continue;
+                }
+                let Ok(Some(mut existing)) = self.archive.message(&chat, &id) else {
+                    complete = false;
+                    continue;
+                };
+                if existing.edited
+                    || !matches!(existing.content, crate::model::Content::Text { .. })
+                {
+                    continue;
+                }
+                let Some(mut content) = super::classify(&raw) else {
+                    continue;
+                };
+                if !matches!(
+                    content,
+                    crate::model::Content::Text {
+                        preview: Some(_),
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                content.keep_local_paths(&existing.content);
+                if let (
+                    crate::model::Content::Text { preview: new, .. },
+                    crate::model::Content::Text { preview, .. },
+                ) = (&mut content, &mut existing.content)
+                {
+                    std::mem::swap(preview, new);
+                }
+                let thumbnail = existing
+                    .thumbnail
+                    .or_else(|| super::thumbnail_of(raw.base_message()));
+                if self
+                    .archive
+                    .set_derived(
+                        &chat,
+                        &id,
+                        &existing.content,
+                        &existing.mentions,
+                        thumbnail.as_deref(),
+                        existing.forwarded,
+                    )
+                    .is_err()
+                {
+                    complete = false;
+                }
+            }
+            if self.archive.end_batch().is_err() {
+                return;
+            }
+        }
+        if complete {
+            let _ = self.archive.set_meta(KEY, "1");
+        }
+    }
+}
+
+/// Use the protocol library to download and verify WhatsApp's encrypted link
+/// picture, including messages with no small inline JPEG at all.
+pub(super) fn picture(text: &wa::message::ExtendedTextMessage) -> Option<DownloadParams> {
+    let path = text
+        .thumbnail_direct_path
+        .as_deref()
+        .filter(|path| !path.is_empty())?;
+    DownloadParams::encrypted(
+        path,
+        text.media_key.as_deref()?,
+        text.thumbnail_sha256.as_deref()?,
+        text.thumbnail_enc_sha256.as_deref()?,
+        0,
+        MediaType::LinkThumbnail,
+    )
+    .ok()
+}
+
+/// A forwarded preview can retain the file after the source message is edited.
+pub(super) fn cache_id(preview: &LinkPreview) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(preview.image_sha256.as_deref().unwrap_or_default());
+    hash.update(preview.url.as_bytes());
+    format!("preview-{}", crate::settings::hex(&hash.finalize()))
+}
+
+/// Matches WhatsApp's own link-preview crawler so sites like Facebook,
+/// YouTube, TikTok, Reddit and Amazon serve Open Graph metadata instead of
+/// login walls, bot challenges or oversized SPA shells.
+const USER_AGENT: &str = "WhatsApp/2.25.12.75 A";
 /// Page and picture together.
 const TOTAL_TIME: Duration = Duration::from_secs(5);
 /// The end of `TOTAL_TIME` kept for parsing the page, a head of at most
@@ -16,9 +143,14 @@ const TOTAL_TIME: Duration = Duration::from_secs(5);
 const PARSE_TIME: Duration = Duration::from_millis(500);
 /// Reading stops where the head ends; this bounds a page whose head does not.
 /// Some heads are long: YouTube's tags start about 760 KiB in.
-const MAX_PAGE: usize = 2 * 1024 * 1024;
+const MAX_PAGE: usize = 1024 * 1024;
+const DEFAULT_PAGE_LIMIT: usize = 512 * 1024;
+/// How long a YouTube link waits for oEmbed before reading the video page.
+const OEMBED_TIME: Duration = Duration::from_secs(2);
 const MAX_IMAGE: usize = 2 * 1024 * 1024;
-const MAX_REDIRECTS: usize = 5;
+pub(super) const PICTURE_LIMIT: u64 = MAX_IMAGE as u64;
+pub(super) const PICTURE_LIMIT_ERROR: &str = "Link preview exceeds the 2 MiB download limit";
+const MAX_REDIRECTS: usize = 8;
 const THUMB_SIDE: u32 = 300;
 const MIN_SIDE: u32 = 16;
 /// The widest or tallest picture worth decoding, and the most memory its
@@ -29,25 +161,88 @@ const JPEG_QUALITY: u8 = 70;
 const TITLE_CHARS: usize = 300;
 const DESCRIPTION_CHARS: usize = 600;
 
+/// Bound decoded pixels before egui opens a downloaded preview. Reading the
+/// header keeps full-quality pixels without decoding the image twice.
+pub(super) fn valid_picture(path: &std::path::Path) -> bool {
+    image::ImageReader::open(path)
+        .ok()
+        .and_then(|reader| reader.with_guessed_format().ok())
+        .and_then(|reader| reader.into_dimensions().ok())
+        .is_some_and(|(width, height)| {
+            width > 0
+                && height > 0
+                && width <= MAX_SOURCE_SIDE
+                && height <= MAX_SOURCE_SIDE
+                // Allow for 16-bit RGBA sources as well as 8-bit JPEGs.
+                && u64::from(width) * u64::from(height) * 8 <= MAX_DECODE_BYTES
+        })
+}
+
 /// What a page says about itself, for the preview under an outgoing link.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PageMeta {
     pub title: Option<String>,
     pub description: Option<String>,
+    pub video: bool,
     /// Already resolved against the page's address; always http or https.
     pub image: Option<String>,
 }
 
 /// Read the metadata from the part of `html` before `</head>` or `<body`.
 /// Open Graph wins over Twitter cards, which win over the plain tags.
+#[cfg(test)]
 pub(super) fn parse_page(html: &str, base: &reqwest::Url) -> PageMeta {
-    let end = head_end_after(html.as_bytes(), 0).unwrap_or(html.len());
+    parse_document(html, base, false)
+}
+
+/// Read the metadata from an HTML or XHTML document before `</head>` or `<body`.
+fn parse_document(html: &str, base: &reqwest::Url, xhtml: bool) -> PageMeta {
+    // ASCII lowercasing keeps byte offsets, so searches on `lower` index `html`.
+    let lower = html.to_ascii_lowercase();
+    let end = html.len();
+
     let mut metas: Vec<(String, String)> = Vec::new();
     let mut title_tag = None;
-    scan_tags(&html.as_bytes()[..end], |tag, text| {
-        let tag = &html[tag];
-        if tag_is(tag.as_bytes(), b"meta") {
-            let attrs = attributes(&tag[5..]);
+    let mut at = 0;
+    while let Some(found) = lower[at..end].find('<') {
+        let start = at + found;
+        at = start + 1;
+        let rest = &lower[start..end];
+        if rest.starts_with("<!--") {
+            at = lower[start + 4..end]
+                .find("-->")
+                .map_or(end, |n| start + 4 + n + 3);
+        } else if tag_is(rest, "<script")
+            || tag_is(rest, "<style")
+            || (xhtml && rest.starts_with("<![cdata["))
+        {
+            if rest.starts_with("<![cdata[") {
+                at = lower[start + 9..]
+                    .find("]]>")
+                    .map_or(end, |n| start + 12 + n);
+                continue;
+            }
+            let Some(open) = find_tag_end(rest) else {
+                break;
+            };
+            let body = start + open + 1;
+            let name = if tag_is(rest, "<script") {
+                b"script".as_slice()
+            } else {
+                b"style"
+            };
+            at = if xhtml && is_self_closing_bytes(&rest.as_bytes()[..open]) {
+                body
+            } else {
+                RawText::new(name, body)
+                    .close(html.as_bytes(), xhtml)
+                    .unwrap_or(end)
+            };
+        } else if tag_is(rest, "</head") || tag_is(rest, "<body") {
+            break;
+        } else if tag_is(rest, "<meta") {
+            let (attrs, used) = attributes(&html[start + 5..end]);
+            at = start + 5 + used;
             let mut key = None;
             let mut content = None;
             for (name, value) in attrs {
@@ -60,10 +255,22 @@ pub(super) fn parse_page(html: &str, base: &reqwest::Url) -> PageMeta {
             if let (Some(key), Some(content)) = (key, content) {
                 metas.push((key.trim().to_ascii_lowercase(), content));
             }
-        } else if title_tag.is_none() && tag_is(tag.as_bytes(), b"title") {
-            title_tag = Some(decode(&html[text]));
+        } else if title_tag.is_none() && tag_is(rest, "<title") {
+            let Some(open) = find_tag_end(rest) else {
+                break;
+            };
+            let body = start + open + 1;
+            // An unclosed title runs at most to the end of the head.
+            let close = find_title_end(&lower, body, end);
+            title_tag = Some(decode(&html[body..close]));
+            at = close;
+        } else if is_tag_start(rest.as_bytes()) {
+            let Some(open) = find_tag_end(rest) else {
+                break;
+            };
+            at = start + open + 1;
         }
-    });
+    }
 
     let first = |keys: &[&str], limit: usize| {
         keys.iter().find_map(|wanted| {
@@ -79,7 +286,15 @@ pub(super) fn parse_page(html: &str, base: &reqwest::Url) -> PageMeta {
         &["og:description", "twitter:description", "description"],
         DESCRIPTION_CHARS,
     );
-    let image = ["og:image", "twitter:image"].iter().find_map(|wanted| {
+    let image = [
+        "og:image",
+        "og:image:secure_url",
+        "og:image:url",
+        "twitter:image",
+        "twitter:image:src",
+    ]
+    .iter()
+    .find_map(|wanted| {
         metas
             .iter()
             .filter(|(key, _)| key == wanted)
@@ -88,20 +303,151 @@ pub(super) fn parse_page(html: &str, base: &reqwest::Url) -> PageMeta {
     PageMeta {
         title,
         description,
+        video: first(&["og:type"], 80)
+            .is_some_and(|kind| kind == "video" || kind.starts_with("video.")),
         image,
     }
 }
 
-/// Match the name after the opening `<` up to a tag name boundary.
-fn tag_is(tag: &[u8], name: &[u8]) -> bool {
-    tag.get(1..1 + name.len())
-        .is_some_and(|found| found.eq_ignore_ascii_case(name))
-        && tag.get(1 + name.len()).copied().is_some_and(ends_name)
+/// Match a tag name in a lowercase HTML slice up to a tag name boundary.
+fn tag_is(rest: &str, name: &str) -> bool {
+    rest.starts_with(name)
+        && rest
+            .as_bytes()
+            .get(name.len())
+            .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+}
+
+/// Tracks HTML tag-name and attribute-value boundaries so quotes only open at
+/// the start of an attribute value and `>` inside quoted values is ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TagAttrState {
+    TagName,
+    BeforeName,
+    Name,
+    BeforeValue,
+    Unquoted,
+    Quoted(u8),
+}
+
+impl TagAttrState {
+    /// Scans `bytes` for the closing `>`, updating `self` and `last_non_ws` so
+    /// incremental callers can resume across network chunks.
+    fn advance(&mut self, bytes: &[u8], last_non_ws: &mut u8) -> Option<usize> {
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Self::Quoted(quote) = *self {
+                let offset = bytes[i..].iter().position(|&b| b == quote)?;
+                i += offset + 1;
+                *self = Self::BeforeName;
+                *last_non_ws = quote;
+                continue;
+            }
+            let byte = bytes[i];
+            if byte == b'>' {
+                return Some(i);
+            }
+            if !byte.is_ascii_whitespace() {
+                *last_non_ws = byte;
+            }
+            *self = match *self {
+                Self::TagName => {
+                    if byte.is_ascii_whitespace() || byte == b'/' {
+                        Self::BeforeName
+                    } else {
+                        Self::TagName
+                    }
+                }
+                Self::BeforeName => {
+                    if byte.is_ascii_whitespace() || byte == b'/' {
+                        Self::BeforeName
+                    } else {
+                        Self::Name
+                    }
+                }
+                Self::Name => match byte {
+                    b'=' => Self::BeforeValue,
+                    b'/' => Self::BeforeName,
+                    _ => Self::Name,
+                },
+                Self::BeforeValue => {
+                    if byte.is_ascii_whitespace() {
+                        Self::BeforeValue
+                    } else if matches!(byte, b'"' | b'\'') {
+                        Self::Quoted(byte)
+                    } else {
+                        Self::Unquoted
+                    }
+                }
+                Self::Unquoted => {
+                    if byte.is_ascii_whitespace() {
+                        Self::BeforeName
+                    } else {
+                        Self::Unquoted
+                    }
+                }
+                Self::Quoted(_) => unreachable!(),
+            };
+            i += 1;
+        }
+        None
+    }
+}
+
+fn is_tag_boundary(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == b'>' || byte == b'/'
+}
+
+/// Whether `bytes` starts an HTML opening or closing tag (`<a...` or `</a...`).
+fn is_tag_start(bytes: &[u8]) -> bool {
+    if bytes.first() != Some(&b'<') {
+        return false;
+    }
+    match bytes.get(1) {
+        Some(&b) if b.is_ascii_alphabetic() => true,
+        Some(&b'/') => bytes.get(2).is_some_and(u8::is_ascii_alphabetic),
+        _ => false,
+    }
+}
+
+/// Finds the closing `>` of a tag starting at `<`, ignoring `>` inside quoted
+/// attribute values while treating quotes inside unquoted values literally.
+fn find_tag_end(tag: &str) -> Option<usize> {
+    let bytes = tag.as_bytes();
+    let start = if bytes.starts_with(b"</") {
+        2
+    } else if bytes.starts_with(b"<") {
+        1
+    } else {
+        0
+    };
+    let mut state = TagAttrState::TagName;
+    let mut last_non_ws = 0;
+    let offset = state.advance(&bytes[start..], &mut last_non_ws)?;
+    Some(start + offset)
+}
+
+/// A literal head marker is text in a closed title. For a broken
+/// title use the head boundary as the fallback.
+fn find_title_end(lower: &str, body: usize, end: usize) -> usize {
+    if let Some(close) = RawText::new(b"title", body).close(lower.as_bytes(), false) {
+        return close;
+    }
+    let mut at = body;
+    while let Some(found) = lower[at..end].find('<') {
+        let start = at + found;
+        let rest = &lower[start..end];
+        if tag_is(rest, "</title") || tag_is(rest, "</head") || tag_is(rest, "<body") {
+            return start;
+        }
+        at = start + 1;
+    }
+    end
 }
 
 /// The attributes of a tag whose name has been read, with lowercase names and
 /// decoded values.
-fn attributes(input: &str) -> Vec<(String, String)> {
+fn attributes(input: &str) -> (Vec<(String, String)>, usize) {
     let bytes = input.as_bytes();
     let skip_space = |mut i: usize| {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -113,7 +459,7 @@ fn attributes(input: &str) -> Vec<(String, String)> {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'>' => break,
+            b'>' => return (out, i + 1),
             c if c.is_ascii_whitespace() || c == b'/' => i += 1,
             _ => {
                 let start = i;
@@ -159,7 +505,7 @@ fn attributes(input: &str) -> Vec<(String, String)> {
             }
         }
     }
-    out
+    (out, bytes.len())
 }
 
 /// Collapse whitespace and cap at `limit` characters; `None` if nothing is left.
@@ -399,149 +745,130 @@ impl reqwest::dns::Resolve for GuardedResolver {
 }
 
 /// The page up to where its head ends, which is all `parse_page` reads, or
-/// `MAX_PAGE` bytes. A head cut short, by the cap, at `deadline` or by a failed
+/// `limit` bytes. A head cut short, by the cap, at `deadline` or by a failed
 /// read, keeps only its whole tags, so a page that stalls or breaks off still
 /// gives what its head named. A page that simply ends loses only a tag it left
 /// unfinished, so the text of a title it never closed stays.
-async fn read_head(mut response: reqwest::Response, deadline: tokio::time::Instant) -> Vec<u8> {
+async fn read_head(
+    mut response: reqwest::Response,
+    deadline: tokio::time::Instant,
+    limit: usize,
+    xhtml: bool,
+) -> Vec<u8> {
     let mut body = Vec::new();
-    loop {
+    let mut scan = HeadScanner::new(xhtml);
+    let mut utf16 = None;
+    let mut eof = false;
+    while body.len() < limit {
         let chunk = match tokio::time::timeout_at(deadline, response.chunk()).await {
-            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(Some(bytes))) => bytes,
             Ok(Ok(None)) => {
-                if let Some(start) = scan_tags(&body, |_, _| {}).open_tag {
-                    body.truncate(start);
-                }
+                eof = true;
                 break;
             }
-            Ok(Err(_)) | Err(_) => {
-                body.truncate(whole_tags_end(&body));
-                break;
-            }
+            _ => break,
         };
-        let scanned = body.len();
-        body.extend_from_slice(&chunk);
-        if let Some(end) = head_end_after(&body, scanned).filter(|&end| end <= MAX_PAGE) {
-            body.truncate(end);
-            break;
+        body.extend_from_slice(&chunk[..chunk.len().min(limit - body.len())]);
+        if xhtml && scan.cursor == 0 {
+            if body.len() < 2 {
+                continue;
+            }
+            utf16 = match &body[..2] {
+                [0xff, 0xfe] | [b'<', 0] => Some(true),
+                [0xfe, 0xff] | [0, b'<'] => Some(false),
+                _ => None,
+            };
         }
-        if body.len() >= MAX_PAGE {
-            body.truncate(MAX_PAGE);
-            body.truncate(whole_tags_end(&body));
-            break;
+        if utf16.is_none() && scan.advance(&body) {
+            body.truncate(scan.start);
+            return body;
         }
+    }
+    if let Some(le) = utf16 {
+        let units = body.as_chunks::<2>().0.iter().map(|c| {
+            if le {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        });
+        body = char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect::<String>()
+            .into_bytes();
+        if scan.advance(&body) {
+            body.truncate(scan.start);
+            return body;
+        }
+    }
+    if !eof {
+        body.truncate(scan.whole);
+    } else if matches!(scan.state, HeadScanState::Tag { .. }) {
+        body.truncate(scan.start);
     }
     body
 }
 
-/// Where `</head>` or `<body` first starts in `body` after its first `scanned`
-/// bytes, including a marker split across that point.
-fn head_end_after(body: &[u8], scanned: usize) -> Option<usize> {
-    const MARKERS: [&[u8]; 2] = [b"</head>", b"<body"];
-    let from = scanned.saturating_sub(b"</head>".len() - 1);
-    (from..body.len()).find(|&at| {
-        MARKERS.iter().any(|marker| {
-            body.get(at..at + marker.len())
-                .is_some_and(|found| found.eq_ignore_ascii_case(marker))
-        })
-    })
-}
-
-/// How much of `head` runs through the last `>` that closes a tag. A `>`
-/// inside a quoted attribute value closes nothing, so a cut there cannot leave
-/// half a value for `parse_page` to read as a title. The text of a script, a
-/// style, a title or a comment is not markup, so its `<` and quotes open
-/// nothing either.
+#[cfg(test)]
 fn whole_tags_end(head: &[u8]) -> usize {
-    scan_tags(head, |_, _| {}).whole
+    let mut scan = HeadScanner::new(false);
+    scan.advance(head);
+    scan.whole
 }
 
-/// Where a head's markup stands at its last byte.
-struct TagScan {
-    /// How much runs through the last `>` that closes a tag.
-    whole: usize,
-    /// Where a tag still open at the end starts.
-    open_tag: Option<usize>,
+/// Preserve the cursor across network chunks, including split closing tags
+/// and CDATA containing what looks like the end of a script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawText {
+    name: &'static [u8],
+    at: usize,
+    cdata: bool,
 }
-
-/// Visit each complete tag and the text it encloses for script, style and
-/// title. An unclosed text element runs to the end of the head.
-fn scan_tags(head: &[u8], mut visit: impl FnMut(Range<usize>, Range<usize>)) -> TagScan {
-    let mut whole = 0;
-    let mut tag_start = None;
-    // As `attributes` reads them: a quote opens a value only right after `=`.
-    let mut after_equals = false;
-    let mut quote = None;
-    let mut at = 0;
-    while let Some(&byte) = head.get(at) {
-        if let Some(open) = quote {
-            if byte == open {
-                quote = None;
-            }
-        } else if let Some(start) = tag_start {
-            if byte == b'>' {
-                tag_start = None;
-                after_equals = false;
-                whole = at + 1;
-                let mut text_end = whole;
-                if let Some(name) = text_element(&head[start..whole]) {
-                    let text = &head[whole..];
-                    text_end += end_tag_in(text, name).unwrap_or(text.len());
-                }
-                visit(start..whole, whole..text_end);
-                at = text_end;
-                continue;
-            } else if after_equals && matches!(byte, b'"' | b'\'') {
-                quote = Some(byte);
-                after_equals = false;
-            } else if byte == b'=' {
-                after_equals = true;
-            } else if !byte.is_ascii_whitespace() {
-                after_equals = false;
-            }
-        } else if head[at..].starts_with(b"<!--") {
-            // A comment's text is not markup: skip it through its `-->`.
-            match head[at + 2..].windows(3).position(|found| found == b"-->") {
-                Some(length) => {
-                    at += 2 + length + 3;
-                    whole = at;
-                    continue;
-                }
-                // The rest is the comment's text, not a tag.
-                None => break,
-            }
-        } else if byte == b'<' {
-            tag_start = Some(at);
+impl RawText {
+    fn new(name: &'static [u8], at: usize) -> Self {
+        Self {
+            name,
+            at,
+            cdata: false,
         }
-        at += 1;
     }
-    TagScan {
-        whole,
-        open_tag: tag_start,
+    fn close(&mut self, buf: &[u8], xhtml: bool) -> Option<usize> {
+        while self.at < buf.len() {
+            let rest = &buf[self.at..];
+            if self.cdata {
+                let Some(n) = find_ascii_ci(rest, b"]]>") else {
+                    self.at += rest.len().saturating_sub(2);
+                    return None;
+                };
+                self.at += n + 3;
+                self.cdata = false;
+                continue;
+            }
+            let Some(n) = rest.iter().position(|&c| c == b'<') else {
+                self.at = buf.len();
+                return None;
+            };
+            self.at += n;
+            let tag = &buf[self.at..];
+            let len = self.name.len() + 2;
+            if tag.len() <= len || (xhtml && tag.len() < 9 && b"<![CDATA[".starts_with(tag)) {
+                return None;
+            }
+            if xhtml && tag.starts_with(b"<![CDATA[") {
+                self.at += 9;
+                self.cdata = true;
+                continue;
+            }
+            if tag.starts_with(b"</")
+                && tag[2..len].eq_ignore_ascii_case(self.name)
+                && is_tag_boundary(tag[len])
+            {
+                return Some(self.at);
+            }
+            self.at += 1;
+        }
+        None
     }
-}
-
-/// The name of the element `tag`, from its `<`, starts if its text is not
-/// markup: `script` and `style` (raw text) and `title` (escapable raw text).
-fn text_element(tag: &[u8]) -> Option<&'static [u8]> {
-    [&b"script"[..], b"style", b"title"]
-        .into_iter()
-        .find(|name| tag_is(tag, name))
-}
-
-/// Where the end tag `</name`, followed by the end of its name, first starts
-/// in `text`; `</scripture` does not end a script.
-fn end_tag_in(text: &[u8], name: &[u8]) -> Option<usize> {
-    let length = name.len() + 3;
-    text.windows(length).position(|found| {
-        found.starts_with(b"</")
-            && found[2..2 + name.len()].eq_ignore_ascii_case(name)
-            && ends_name(found[length - 1])
-    })
-}
-
-fn ends_name(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/')
 }
 
 /// The body up to `limit` bytes, and whether more followed.
@@ -557,6 +884,193 @@ async fn read_body(mut response: reqwest::Response, limit: usize) -> Option<(Vec
     Some((body, false))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TagKind {
+    HeadOrBody,
+    Raw(&'static [u8]),
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadScanState {
+    Normal,
+    Comment,
+    Raw(RawText),
+    Tag {
+        kind: TagKind,
+        attr: TagAttrState,
+        last_non_ws: u8,
+    },
+}
+
+/// Incrementally scans raw HTML/XHTML bytes across network chunks in linear
+/// time to detect a real `</head>` or `<body>` boundary outside comments,
+/// scripts, styles and quoted tag attributes.
+struct HeadScanner {
+    start: usize,
+    whole: usize,
+    state: HeadScanState,
+    cursor: usize,
+    xhtml: bool,
+}
+
+impl HeadScanner {
+    fn new(xhtml: bool) -> Self {
+        Self {
+            start: 0,
+            whole: 0,
+            state: HeadScanState::Normal,
+            cursor: 0,
+            xhtml,
+        }
+    }
+
+    /// Scans newly appended bytes in `buf` and returns `true` once a real
+    /// `</head>` or `<body>` tag is reached.
+    fn advance(&mut self, buf: &[u8]) -> bool {
+        loop {
+            match self.state {
+                HeadScanState::Comment => {
+                    if let Some(pos) = find_ascii_ci(&buf[self.cursor..], b"-->") {
+                        self.cursor += pos + 3;
+                        self.state = HeadScanState::Normal;
+                    } else {
+                        self.cursor = buf.len().saturating_sub(2).max(self.cursor);
+                        return false;
+                    }
+                }
+                HeadScanState::Raw(mut text) => {
+                    let Some(end) = text.close(buf, self.xhtml) else {
+                        self.state = HeadScanState::Raw(text);
+                        return false;
+                    };
+                    self.cursor = end;
+                    self.state = HeadScanState::Normal;
+                }
+                HeadScanState::Tag {
+                    kind,
+                    mut attr,
+                    mut last_non_ws,
+                } => {
+                    let Some(offset) = attr.advance(&buf[self.cursor..], &mut last_non_ws) else {
+                        self.cursor = buf.len();
+                        self.state = HeadScanState::Tag {
+                            kind,
+                            attr,
+                            last_non_ws,
+                        };
+                        return false;
+                    };
+                    self.cursor += offset + 1;
+                    self.whole = self.cursor;
+                    match kind {
+                        TagKind::HeadOrBody => return true,
+                        TagKind::Raw(name) => {
+                            self.state = if self.xhtml && last_non_ws == b'/' {
+                                HeadScanState::Normal
+                            } else {
+                                HeadScanState::Raw(RawText::new(name, self.cursor))
+                            };
+                        }
+                        TagKind::Other => self.state = HeadScanState::Normal,
+                    }
+                }
+                HeadScanState::Normal => {
+                    let Some(offset) = buf[self.cursor..].iter().position(|&b| b == b'<') else {
+                        self.cursor = buf.len();
+                        return false;
+                    };
+                    let start = self.cursor + offset;
+                    self.start = start;
+                    let rest = &buf[start..];
+                    if rest.len() < 2 {
+                        self.cursor = start;
+                        return false;
+                    }
+                    if rest[1] == b'!' {
+                        if rest.len() < 4 {
+                            self.cursor = start;
+                            return false;
+                        }
+                        if rest.starts_with(b"<!--") {
+                            self.cursor = start + 4;
+                            self.state = HeadScanState::Comment;
+                        } else {
+                            self.cursor = start + 2;
+                        }
+                        continue;
+                    }
+                    let name_start = if rest[1] == b'/' {
+                        if rest.len() < 3 {
+                            self.cursor = start;
+                            return false;
+                        }
+                        if !rest[2].is_ascii_alphabetic() {
+                            self.cursor = start + 2;
+                            continue;
+                        }
+                        2
+                    } else if rest[1].is_ascii_alphabetic() {
+                        1
+                    } else {
+                        self.cursor = start + 1;
+                        continue;
+                    };
+                    // Only the first 7 letters can distinguish `</head`, `<body`,
+                    // `<script`, or `<style`; longer names move into tag scanning
+                    // immediately so split chunks stay linear.
+                    let max_end = rest.len().min(name_start + 7);
+                    let mut name_end = name_start;
+                    while name_end < max_end && rest[name_end].is_ascii_alphabetic() {
+                        name_end += 1;
+                    }
+                    if name_end == rest.len() && name_end < name_start + 7 {
+                        self.cursor = start;
+                        return false;
+                    }
+                    let boundary = rest.get(name_end).is_some_and(|&b| is_tag_boundary(b));
+                    let name = &rest[..name_end];
+                    let (kind, attr) = if !boundary {
+                        (TagKind::Other, TagAttrState::TagName)
+                    } else if name.eq_ignore_ascii_case(b"</head")
+                        || name.eq_ignore_ascii_case(b"<body")
+                    {
+                        (TagKind::HeadOrBody, TagAttrState::BeforeName)
+                    } else if name.eq_ignore_ascii_case(b"<script") {
+                        (TagKind::Raw(b"script"), TagAttrState::BeforeName)
+                    } else if name.eq_ignore_ascii_case(b"<style") {
+                        (TagKind::Raw(b"style"), TagAttrState::BeforeName)
+                    } else if name.eq_ignore_ascii_case(b"<title") {
+                        (TagKind::Raw(b"title"), TagAttrState::BeforeName)
+                    } else {
+                        (TagKind::Other, TagAttrState::BeforeName)
+                    };
+                    self.cursor = start + name_end;
+                    self.state = HeadScanState::Tag {
+                        kind,
+                        attr,
+                        last_non_ws: 0,
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn is_self_closing_bytes(open_tag: &[u8]) -> bool {
+    open_tag
+        .iter()
+        .rev()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'/')
+}
+
 /// Makes SOCKS proxies resolve the target name themselves, so it is never
 /// looked up on this computer. Credentials and other schemes are unchanged.
 fn proxy_url_for_preview(url: &str) -> String {
@@ -569,9 +1083,33 @@ fn proxy_url_for_preview(url: &str) -> String {
     }
 }
 
-fn client(url: &reqwest::Url) -> Option<reqwest::Client> {
+/// One account's preview client, kept so later previews reuse its
+/// connections, and rebuilt when the proxy changes.
+#[derive(Clone, Default)]
+pub(super) struct Clients(Arc<Mutex<Option<ProxiedClient>>>);
+
+/// A client and the proxy it was built for.
+type ProxiedClient = (Option<String>, reqwest::Client);
+
+fn client(clients: &Clients, url: &reqwest::Url) -> Option<reqwest::Client> {
     crate::proxy::https_ready();
-    let mut builder = reqwest::Client::builder()
+    let proxy = crate::proxy::from_settings()
+        .ok()?
+        .or_else(|| url.host_str().and_then(crate::proxy::from_env))
+        .map(|proxy| proxy_url_for_preview(proxy.url()));
+    let mut cached = clients.0.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((key, client)) = cached.as_ref()
+        && *key == proxy
+    {
+        return Some(client.clone());
+    }
+    let client = build_client(proxy.as_deref())?;
+    *cached = Some((proxy, client.clone()));
+    Some(client)
+}
+
+fn build_client(proxy: Option<&str>) -> Option<reqwest::Client> {
+    let builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() > MAX_REDIRECTS || !literal_host_allowed(attempt.url()) {
@@ -581,37 +1119,135 @@ fn client(url: &reqwest::Url) -> Option<reqwest::Client> {
             }
         }))
         .no_proxy();
-    let proxied = if let Some(proxy) = crate::proxy::from_settings() {
-        builder = builder.proxy(reqwest::Proxy::all(proxy_url_for_preview(proxy.url())).ok()?);
-        true
-    } else if let Some(proxy) = url.host_str().and_then(crate::proxy::from_env) {
-        builder = builder.proxy(reqwest::Proxy::all(proxy_url_for_preview(proxy.url())).ok()?);
-        true
-    } else {
-        false
+    let builder = match proxy {
+        Some(proxy) => builder.proxy(reqwest::Proxy::all(proxy).ok()?),
+        None => builder.dns_resolver(Arc::new(GuardedResolver)),
     };
-    if !proxied {
-        builder = builder.dns_resolver(Arc::new(GuardedResolver));
-    }
     builder.build().ok()
 }
 
-/// Read the page at `url` and, if it describes itself, its picture. Only the
-/// linked site is contacted. Gives `None` on any failure or when the page says
-/// nothing; nothing about the link is logged.
-pub(super) async fn fetch(url: String) -> Option<ComposedPreview> {
-    fetch_inner(url, tokio::time::Instant::now() + TOTAL_TIME).await
+/// The video a YouTube link plays.
+fn youtube_id(url: &reqwest::Url) -> Option<String> {
+    let host = url.host_str()?;
+    let host = ["www.", "m.", "music."]
+        .iter()
+        .find_map(|prefix| host.strip_prefix(prefix))
+        .unwrap_or(host);
+    let mut segments = url.path_segments()?;
+    let id = match host {
+        "youtu.be" => segments.next()?.to_owned(),
+        "youtube.com" | "youtube-nocookie.com" => match segments.next()? {
+            "watch" => url
+                .query_pairs()
+                .find(|(key, _)| key == "v")?
+                .1
+                .into_owned(),
+            "shorts" | "live" | "embed" | "v" => segments.next()?.to_owned(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (id.len() == 11
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+    .then_some(id)
 }
 
-/// Every wait is bounded by `deadline`; a head cut short by it is still read.
-async fn fetch_inner(url: String, deadline: tokio::time::Instant) -> Option<ComposedPreview> {
+#[derive(serde::Deserialize)]
+struct OEmbed {
+    title: Option<String>,
+    author_name: Option<String>,
+}
+
+/// A YouTube video's title, channel and thumbnail, read from YouTube's small
+/// oEmbed answer and its thumbnail together instead of the watch page.
+async fn fetch_youtube(
+    client: &reqwest::Client,
+    requested: &str,
+    id: &str,
+    deadline: tokio::time::Instant,
+) -> Option<ComposedPreview> {
+    let mut oembed = reqwest::Url::parse("https://www.youtube.com/oembed").ok()?;
+    oembed
+        .query_pairs_mut()
+        .append_pair("url", &format!("https://www.youtube.com/watch?v={id}"))
+        .append_pair("format", "json");
+    let info = tokio::time::timeout(OEMBED_TIME, async {
+        let response = client.get(oembed).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let (bytes, truncated) = read_body(response, 64 * 1024).await?;
+        if truncated {
+            return None;
+        }
+        serde_json::from_slice::<OEmbed>(&bytes).ok()
+    });
+    let picture = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+    let thumbnail = fetch_image(client, &picture);
+    tokio::pin!(info, thumbnail);
+    let mut early_thumbnail = None;
+    let info = loop {
+        tokio::select! {
+            info = &mut info => break info.ok().flatten(),
+            fetched = &mut thumbnail, if early_thumbnail.is_none() => {
+                early_thumbnail = Some(fetched);
+            }
+        }
+    };
+    // Returning here drops the thumbnail request, so the page fallback keeps
+    // its share of the time.
+    let info = info?;
+    let title = info
+        .title
+        .as_deref()
+        .and_then(|title| clean(title, TITLE_CHARS))?;
+    let thumbnail = match early_thumbnail {
+        Some(thumbnail) => thumbnail,
+        None => tokio::time::timeout_at(deadline, thumbnail)
+            .await
+            .ok()
+            .flatten(),
+    };
+    Some(ComposedPreview {
+        preview: LinkPreview {
+            url: requested.to_owned(),
+            video: true,
+            image: None,
+            image_sha256: None,
+            title: Some(title),
+            description: info
+                .author_name
+                .as_deref()
+                .and_then(|author| clean(author, DESCRIPTION_CHARS)),
+        },
+        thumbnail,
+    })
+}
+
+/// Read the page at `url` and, if it describes itself, its picture. Only the
+/// linked site is contacted, and for a YouTube video YouTube's oEmbed answer
+/// and thumbnail host. Gives `None` on any failure or when the page says
+/// nothing; nothing about the link is logged.
+pub(super) async fn fetch(url: String, clients: Clients) -> Option<ComposedPreview> {
+    fetch_inner(url, &clients).await
+}
+
+async fn fetch_inner(url: String, clients: &Clients) -> Option<ComposedPreview> {
+    let deadline = tokio::time::Instant::now() + TOTAL_TIME;
     // The preview names the address that was asked for, not where it led.
     let requested = crate::safety::preview_url(&url)?;
     let parsed = reqwest::Url::parse(&requested).ok()?;
     if !literal_host_allowed(&parsed) {
         return None;
     }
-    let client = client(&parsed)?;
+    let client = client(clients, &parsed)?;
+    if let Some(id) = youtube_id(&parsed)
+        && let Some(preview) = fetch_youtube(&client, &requested, &id, deadline).await
+    {
+        return Some(preview);
+    }
     preview_from(&client, requested, parsed, deadline).await
 }
 
@@ -626,33 +1262,32 @@ async fn preview_from(
     // Reading stops early enough to leave parsing its time before `deadline`,
     // so a head cut short by the time still gives its title.
     let read_by = deadline.checked_sub(PARSE_TIME).unwrap_or(deadline);
-    let response = tokio::time::timeout_at(read_by, client.get(parsed).send())
-        .await
-        .ok()?
-        .ok()?;
+    let response = tokio::time::timeout_at(
+        read_by,
+        client
+            .get(parsed)
+            .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !response.status().is_success() {
         return None;
     }
-    let is_html = response
+    let mime = response
         .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("text/html")
-        });
-    if !is_html {
+        .get(reqwest::header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim();
+    let xhtml = mime.eq_ignore_ascii_case("application/xhtml+xml");
+    if !xhtml && !mime.eq_ignore_ascii_case("text/html") {
         return None;
     }
-    let base = response.url().clone();
-    let bytes = read_head(response, read_by).await;
-    // Parsing a large page is CPU work no timeout or abort can interrupt, so it
-    // runs on its own thread and is waited for only until `deadline`.
-    let parse =
-        tokio::task::spawn_blocking(move || parse_page(&String::from_utf8_lossy(&bytes), &base));
-    let meta = tokio::time::timeout_at(deadline, parse).await.ok()?.ok()?;
+    let meta = read_page(response, read_by, deadline, xhtml).await?;
     if meta.title.is_none() && meta.description.is_none() && meta.image.is_none() {
         return None;
     }
@@ -669,6 +1304,9 @@ async fn preview_from(
     };
     Some(ComposedPreview {
         preview: LinkPreview {
+            image_sha256: None,
+            video: meta.video,
+            image: None,
             url: requested,
             title: meta.title,
             description: meta.description,
@@ -677,13 +1315,39 @@ async fn preview_from(
     })
 }
 
+async fn read_page(
+    response: reqwest::Response,
+    read_by: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    xhtml: bool,
+) -> Option<PageMeta> {
+    // YouTube can put Open Graph tags 850 KiB into the head. Use the final
+    // host after redirects, including those from youtu.be.
+    let base = response.url().clone();
+    let limit = match base.host_str() {
+        Some("youtube.com" | "www.youtube.com" | "m.youtube.com" | "youtu.be") => MAX_PAGE,
+        _ => DEFAULT_PAGE_LIMIT,
+    };
+    let bytes = read_head(response, read_by, limit, xhtml).await;
+    // Parsing a large page is CPU work no timeout or abort can interrupt.
+    let parse = tokio::task::spawn_blocking(move || {
+        parse_document(&String::from_utf8_lossy(&bytes), &base, xhtml)
+    });
+    tokio::time::timeout_at(deadline, parse).await.ok()?.ok()
+}
+
 async fn fetch_image(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     let url = reqwest::Url::parse(url).ok()?;
     // A literal address skips the resolver, so check it here.
     if !literal_host_allowed(&url) {
         return None;
     }
-    let response = client.get(url).send().await.ok()?;
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "image/*,*/*;q=0.8")
+        .send()
+        .await
+        .ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -702,6 +1366,36 @@ mod tests {
     use super::*;
     use std::net::IpAddr;
 
+    #[test]
+    fn link_preview_download_uses_link_thumbnail_keys_and_hashes() {
+        use whatsapp_rust::wacore::download::Downloadable;
+        let mut text = wa::message::ExtendedTextMessage::default();
+        text.thumbnail_direct_path = Some("/v/t62/synthetic".into());
+        text.media_key = Some(vec![1; 32]);
+        text.thumbnail_sha256 = Some(vec![2; 32]);
+        text.thumbnail_enc_sha256 = Some(vec![3; 32]);
+        let full = picture(&text).expect("valid encrypted picture");
+        assert_eq!(full.app_info(), MediaType::LinkThumbnail);
+        assert_eq!(full.direct_path(), text.thumbnail_direct_path.as_deref());
+        assert_eq!(full.media_key(), text.media_key.as_deref());
+        assert_eq!(full.file_sha256(), text.thumbnail_sha256.as_deref());
+        assert_eq!(full.file_enc_sha256(), text.thumbnail_enc_sha256.as_deref());
+        text.media_key = Some(vec![1; 31]);
+        assert!(
+            picture(&text).is_none(),
+            "invalid keys never reach the downloader"
+        );
+    }
+
+    #[test]
+    fn link_preview_recognizes_open_graph_video_metadata() {
+        let url = reqwest::Url::parse("https://example.com/clip").unwrap();
+        let meta = parse_page("<meta property='og:type' content='video.other'>", &url);
+        assert!(meta.video);
+        let article = parse_page("<meta property='og:type' content='article'>", &url);
+        assert!(!article.video);
+    }
+
     /// Every `&` here looks for a `;` that never comes; the look is bounded,
     /// so the page decodes in linear time.
     #[test]
@@ -714,6 +1408,11 @@ mod tests {
 
     #[test]
     fn the_head_end_is_found_across_chunks() {
+        fn head_end_after(bytes: &[u8], split: usize) -> Option<usize> {
+            let mut scan = HeadScanner::new(false);
+            assert!(!scan.advance(&bytes[..split]));
+            scan.advance(bytes).then_some(scan.start)
+        }
         let first = b"<head><title>t</title></HE".to_vec();
         assert_eq!(head_end_after(&first, 0), None);
         let mut both = first.clone();
@@ -768,15 +1467,20 @@ mod tests {
         reqwest::Url::parse(&format!("http://{address}/")).unwrap()
     }
 
-    /// A client that reaches the pages served on this machine.
-    fn test_client() -> reqwest::Client {
+    fn local_client() -> reqwest::Client {
         crate::proxy::https_ready();
-        reqwest::Client::new()
+        reqwest::Client::builder().no_proxy().build().unwrap()
     }
 
     async fn read_url(url: reqwest::Url, wait: Duration) -> String {
-        let response = test_client().get(url).send().await.unwrap();
-        let body = read_head(response, tokio::time::Instant::now() + wait).await;
+        let response = local_client().get(url).send().await.unwrap();
+        let body = read_head(
+            response,
+            tokio::time::Instant::now() + wait,
+            MAX_PAGE,
+            false,
+        )
+        .await;
         String::from_utf8(body).unwrap()
     }
 
@@ -822,7 +1526,7 @@ mod tests {
         let url = local_page(sent, 100_000).await;
         // Reading stops `PARSE_TIME` before this, `STALL_TIME` from now.
         let deadline = tokio::time::Instant::now() + PARSE_TIME + STALL_TIME;
-        let preview = preview_from(&test_client(), url.to_string(), url.clone(), deadline)
+        let preview = preview_from(&local_client(), url.to_string(), url.clone(), deadline)
             .await
             .expect("a preview from what came");
         // `timeout_at` returns once its deadline has passed, so allow the
@@ -1097,6 +1801,190 @@ mod tests {
     }
 
     #[test]
+    fn ignores_head_and_body_markers_in_scripts_styles_and_comments() {
+        let html = r#"<html><head>
+            <!-- </head><body> -->
+            <script>const html = "</head><body>";</script>
+            <style>/* <body> */</style>
+            <meta property="og:title" content="After Script">
+            <meta property="og:image:secure_url" content="/secure.jpg">
+            </head><body><meta property="og:description" content="late"></body></html>"#;
+        let meta = parse_page(html, &base());
+        assert_eq!(meta.title.as_deref(), Some("After Script"));
+        assert_eq!(meta.image.as_deref(), Some("https://ex.com/secure.jpg"));
+        assert_eq!(meta.description, None);
+    }
+
+    #[test]
+    fn supports_fallback_image_meta_keys() {
+        let meta = parse_page(
+            r#"<head><meta property="og:image:url" content="/url.jpg"></head>"#,
+            &base(),
+        );
+        assert_eq!(meta.image.as_deref(), Some("https://ex.com/url.jpg"));
+        let meta = parse_page(
+            r#"<head><meta name="twitter:image:src" content="/tw.jpg"></head>"#,
+            &base(),
+        );
+        assert_eq!(meta.image.as_deref(), Some("https://ex.com/tw.jpg"));
+    }
+
+    #[tokio::test]
+    async fn xhtml_ignores_fake_markers_and_decodes_utf16() {
+        let src = r#"<head><script><![CDATA[</script></head>]]></script><title>A </head> B</title><meta property="og:description" content="Olá"></head>"#;
+        let bytes: Vec<_> = std::iter::once(0xfeff)
+            .chain(src.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let response = http::Response::new(bytes).into();
+        let bytes = read_head(
+            response,
+            tokio::time::Instant::now() + TOTAL_TIME,
+            MAX_PAGE,
+            true,
+        )
+        .await;
+        let meta = parse_document(std::str::from_utf8(&bytes).unwrap(), &base(), true);
+        assert_eq!(meta.title.as_deref(), Some("A </head> B"));
+        assert_eq!(meta.description.as_deref(), Some("Olá"));
+    }
+
+    #[test]
+    fn unclosed_title_stops_at_head_boundary() {
+        let html = "<head><title>Hello</head><body>Body text</body>";
+        assert_eq!(parse_page(html, &base()).title.as_deref(), Some("Hello"));
+        let header_title = "<head><title>Using </header> tags</title></head>";
+        assert_eq!(
+            parse_page(header_title, &base()).title.as_deref(),
+            Some("Using </header> tags")
+        );
+    }
+
+    #[test]
+    fn xhtml_handles_self_closing_script_and_style() {
+        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml"><head>
+            <script src="/app.js"/>
+            <style />
+            <meta property="og:title" content="XHTML Title"/>
+            </head><body></body></html>"#;
+        assert_eq!(
+            parse_document(xhtml, &base(), true).title.as_deref(),
+            Some("XHTML Title")
+        );
+        // HTML treats `<script/>` as an opening raw-text tag until `</script>`.
+        assert_eq!(parse_document(xhtml, &base(), false).title, None);
+    }
+
+    #[test]
+    fn head_scanner_ignores_markers_across_split_chunks() {
+        let chunks: &[&[u8]] = &[
+            b"<html><head><!",
+            b"-- </head><body> --",
+            b"><script>var x = \"</HEAD>",
+            b"<body>\";</scr",
+            b"ipt><style>/* </head> */</st",
+            b"yle><meta property=\"og:title\" content=\"Real\"></he",
+            b"ad><body>tail</body>",
+        ];
+        let mut buf = Vec::new();
+        let mut scanner = HeadScanner::new(false);
+        for (index, chunk) in chunks.iter().enumerate() {
+            buf.extend_from_slice(chunk);
+            let done = scanner.advance(&buf);
+            assert_eq!(done, index + 1 == chunks.len(), "chunk {index}");
+        }
+        let meta = parse_document(&String::from_utf8_lossy(&buf), &base(), false);
+        assert_eq!(meta.title.as_deref(), Some("Real"));
+    }
+
+    #[test]
+    fn head_scanner_handles_xhtml_self_closing_script() {
+        let mut buf = Vec::new();
+        let mut scanner = HeadScanner::new(true);
+        buf.extend_from_slice(
+            b"<head><script src=\"/a.js\"/><meta property=\"og:title\" content=\"Ok\">",
+        );
+        assert!(!scanner.advance(&buf));
+        buf.extend_from_slice(b"</head><body></body>");
+        assert!(scanner.advance(&buf));
+    }
+
+    #[test]
+    fn head_scanner_skips_quoted_attributes_and_junk_linearly() {
+        let mut buf = Vec::new();
+        let mut scanner = HeadScanner::new(false);
+        buf.extend_from_slice(
+            b"<head><meta name=\"description\" content=\"Example </head > text\">",
+        );
+        assert!(!scanner.advance(&buf));
+        buf.extend_from_slice(b"<meta property=\"og:title\" content=\"Real\"></head>");
+        assert!(scanner.advance(&buf));
+        let meta = parse_document(&String::from_utf8_lossy(&buf), &base(), false);
+        assert_eq!(meta.title.as_deref(), Some("Real"));
+
+        let mut junk = b"<head>".to_vec();
+        junk.extend(std::iter::repeat_n(b'<', 65_536));
+        junk.extend_from_slice(b"></head>");
+        let mut junk_scanner = HeadScanner::new(false);
+        assert!(junk_scanner.advance(&junk));
+    }
+
+    #[test]
+    fn unquoted_attribute_quotes_do_not_break_tag_scanning() {
+        let html = r#"<head>
+            <script data-x=don't></script>
+            <meta property="og:title" content="Real">
+            </head>"#;
+        assert_eq!(parse_page(html, &base()).title.as_deref(), Some("Real"));
+
+        let mut buf = Vec::new();
+        let mut scanner = HeadScanner::new(false);
+        buf.extend_from_slice(b"<head><script data-x=don");
+        assert!(!scanner.advance(&buf));
+        buf.extend_from_slice(b"'t></script><meta property=\"og:title\" content=\"Real\">");
+        assert!(!scanner.advance(&buf));
+        buf.extend_from_slice(b"</head><body></body>");
+        assert!(scanner.advance(&buf));
+        let meta = parse_document(&String::from_utf8_lossy(&buf), &base(), false);
+        assert_eq!(meta.title.as_deref(), Some("Real"));
+
+        let quoted_gt = r#"<head>
+            <script data-x="a > b" data-y=it's></script>
+            <meta property="og:title" content="QuotedGt">
+            </head>"#;
+        assert_eq!(
+            parse_page(quoted_gt, &base()).title.as_deref(),
+            Some("QuotedGt")
+        );
+
+        let title_gt = r#"<head><title data-x="a > b">TitleGt</title></head>"#;
+        assert_eq!(
+            parse_page(title_gt, &base()).title.as_deref(),
+            Some("TitleGt")
+        );
+    }
+
+    #[test]
+    fn unrecognized_tag_quoted_attributes_do_not_trigger_elements() {
+        let chunks: &[&[u8]] = &[
+            b"<head><link rel=\"alternate\" title=\"Example <script>",
+            b" and </head><body> text\" href=\"/feed\">",
+            b"<customlongtagname data-x=\"</head>\">",
+            b"<meta property=\"og:title\" content=\"Real\">",
+            b"</head><body></body>",
+        ];
+        let mut buf = Vec::new();
+        let mut scanner = HeadScanner::new(false);
+        for (index, chunk) in chunks.iter().enumerate() {
+            buf.extend_from_slice(chunk);
+            let done = scanner.advance(&buf);
+            assert_eq!(done, index + 1 == chunks.len(), "chunk {index}");
+        }
+        let meta = parse_document(&String::from_utf8_lossy(&buf), &base(), false);
+        assert_eq!(meta.title.as_deref(), Some("Real"));
+    }
+
+    #[test]
     fn collapses_whitespace_and_caps_length() {
         let html = format!(
             "<title>a\n\t  b</title><meta name=description content=\"{}\">",
@@ -1276,14 +2164,140 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
+    #[test]
+    fn downloaded_picture_checks_dimensions_without_reducing_quality() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("preview.jpg");
+        let small = png(640, 360);
+        for (bytes, accepted) in [
+            (small.clone(), true),
+            (b"not an image".to_vec(), false),
+            (png_claiming(&small, 60000, 60000), false),
+            (png_claiming(&small, 8192, 8192), false),
+            (png_claiming(&small, 4096, 4096), false),
+            (png_claiming(&small, 8193, 100), false),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(valid_picture(&path), accepted);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_youtube_pages_reach_late_video_metadata() {
+        use reqwest::ResponseBuilderExt as _;
+        let mut html = " ".repeat(850 * 1024);
+        html.push_str(r#"<meta property="og:title" content="Video"><meta property="og:image" content="/poster.jpg">"#);
+        html.push_str(&" ".repeat(200 * 1024));
+        html.push_str(r#"<meta property="og:description" content="Past 1 MiB">"#);
+        for host in ["www.youtube.com", "youtu.be", "youtube.com.example.org"] {
+            let response = http::Response::builder()
+                .url(reqwest::Url::parse(&format!("https://{host}/watch?v=example")).unwrap())
+                .body(html.clone())
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + TOTAL_TIME;
+            let meta = read_page(response.into(), deadline, deadline, false)
+                .await
+                .unwrap();
+            if host == "youtube.com.example.org" {
+                assert_eq!(meta, PageMeta::default());
+            } else {
+                assert_eq!(meta.title.as_deref(), Some("Video"));
+                assert_eq!(meta.image, Some(format!("https://{host}/poster.jpg")));
+                assert_eq!(meta.description, None);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn fetch_refuses_local_without_network() {
         for url in ["http://127.0.0.1:9/", "http://printer.local/"] {
-            let result =
-                tokio::time::timeout(std::time::Duration::from_millis(100), fetch(url.into()))
-                    .await
-                    .expect("refused before any connection");
+            let result = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                fetch(url.into(), Clients::default()),
+            )
+            .await
+            .expect("refused before any connection");
             assert!(result.is_none(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_head_keeps_the_head_within_its_limit() {
+        let page = |body: &str| reqwest::Response::from(http::Response::new(body.to_owned()));
+        let head = read_head(
+            page(&"<meta a=b>".repeat(10)),
+            tokio::time::Instant::now() + TOTAL_TIME,
+            10,
+            false,
+        )
+        .await;
+        assert_eq!(head.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn read_head_does_not_wait_for_the_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            let chunk = |text: &str| format!("{:x}\r\n{text}\r\n", text.len());
+            let start = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/html\r\n",
+                "Transfer-Encoding: chunked\r\n\r\n",
+            );
+            socket.write_all(start.as_bytes()).await.unwrap();
+            for part in ["<html><head><title>t</title></HE", "AD><body>"] {
+                socket.write_all(chunk(part).as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        crate::proxy::https_ready();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+        let head = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_head(
+                response,
+                tokio::time::Instant::now() + TOTAL_TIME,
+                DEFAULT_PAGE_LIMIT,
+                false,
+            ),
+        )
+        .await
+        .expect("read_head stops at </head>");
+        assert!(String::from_utf8(head).unwrap().contains("<head>"));
+        server.abort();
+    }
+
+    #[test]
+    fn youtube_links_name_their_video() {
+        let id = |url: &str| youtube_id(&reqwest::Url::parse(url).unwrap());
+        for url in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://m.youtube.com/watch?feature=share&v=dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ?t=42",
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+        ] {
+            assert_eq!(id(url).as_deref(), Some("dQw4w9WgXcQ"), "{url}");
+        }
+        for url in [
+            "https://www.youtube.com/@channel",
+            "https://www.youtube.com/watch?v=short",
+            "https://example.com/watch?v=dQw4w9WgXcQ",
+        ] {
+            assert_eq!(id(url), None, "{url}");
         }
     }
 

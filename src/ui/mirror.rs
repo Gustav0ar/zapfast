@@ -15,21 +15,7 @@ use egui::epaint::{ClippedShape, Shape};
 use egui::layers::ShapeIdx;
 use egui::{Pos2, Rect, pos2};
 
-/// Records for this frame whether the interface is mirrored, so code that
-/// is handed only a `Ui` can ask [`rtl`].
-pub fn set_rtl(ctx: &egui::Context, rtl: bool) {
-    ctx.data_mut(|data| data.insert_temp(rtl_id(), rtl));
-}
-
-/// Whether the interface is mirrored this frame, as [`set_rtl`] recorded.
-pub fn rtl(ctx: &egui::Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(rtl_id()))
-        .unwrap_or(false)
-}
-
-fn rtl_id() -> egui::Id {
-    egui::Id::unique("mirror-rtl")
-}
+pub use crate::rtl::{is as rtl, set as set_rtl};
 
 /// [`mirrored`] when the interface is mirrored this frame.
 pub fn row<R>(ui: &mut egui::Ui, paint: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -130,8 +116,6 @@ pub fn icon(icon: crate::theme::Icon, rtl: bool) -> crate::theme::Icon {
         Icon::ArrowRight => Icon::ArrowLeft,
         Icon::ChevronLeft => Icon::ChevronRight,
         Icon::ChevronRight => Icon::ChevronLeft,
-        Icon::Undo => Icon::Redo,
-        Icon::Redo => Icon::Undo,
         other => other,
     }
 }

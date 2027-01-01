@@ -223,6 +223,27 @@ impl State {
         }
     }
 
+    /// An untagged answer across a clear proves neither exhaustion nor
+    /// silence. Reserve space under the cap for a possible page, without
+    /// starting the account cooldown or charging an empty answer.
+    pub fn defer_history(&mut self, chat: &str, now: Instant, possible_page: bool) {
+        if self.history_chat.as_deref() != Some(chat) {
+            return;
+        }
+        if possible_page {
+            self.count_page(chat);
+        }
+        self.history_chat = None;
+        self.history_retries
+            .entry(chat.to_owned())
+            .or_insert(HistoryRetry {
+                failures: 0,
+                due: now,
+            })
+            .due = now + HISTORY_GAP;
+        self.rotate(chat);
+    }
+
     /// Backs off only the chat whose background request went unanswered.
     pub fn timeout_history(&mut self, chat: &str, now: Instant) -> bool {
         if self.history_chat.as_deref() != Some(chat) {
@@ -262,6 +283,50 @@ impl State {
         // without counting it as a page or a silent response from this chat.
         self.rotate(chat);
         true
+    }
+
+    /// Moves a chat's place, page count and retry delay to the chat it merged
+    /// into, so a privacy-id chat resolved after its history was asked for
+    /// neither loses what was already fetched nor asks the same pages again.
+    pub fn merge_chat(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let mut seen = false;
+        self.queue.retain_mut(|chat| {
+            if chat == from {
+                *chat = to.to_owned();
+            }
+            chat != to || !std::mem::replace(&mut seen, true)
+        });
+        if let Some(focused) = self.focused.take() {
+            self.focused = Some(if focused == from {
+                to.to_owned()
+            } else {
+                focused
+            });
+        }
+        if self.history_chat.as_deref() == Some(from) {
+            self.history_chat = Some(to.to_owned());
+        }
+        if let Some(pages) = self.pages.remove(from) {
+            let pages = pages.max(self.pages.get(to).copied().unwrap_or(0));
+            self.pages.insert(to.to_owned(), pages);
+        }
+        if self.exhausted.remove(from) {
+            self.exhausted.insert(to.to_owned());
+        }
+        if let Some(retry) = self.history_retries.remove(from) {
+            match self.history_retries.get_mut(to) {
+                Some(known) => {
+                    known.failures = known.failures.max(retry.failures);
+                    known.due = known.due.min(retry.due);
+                }
+                None => {
+                    self.history_retries.insert(to.to_owned(), retry);
+                }
+            }
+        }
     }
 
     /// Forgets a chat that is gone or emptied. It holds neither the history
@@ -320,6 +385,7 @@ pub(super) fn targets(chats: &[Chat], on: bool, focused: Option<&str>) -> Vec<Ch
     let chats: Vec<&Chat> = chats
         .iter()
         .filter(|chat| ChatKind::from_id(&chat.id) != ChatKind::Broadcast)
+        .filter(|chat| chat.last.is_some() || !crate::model::is_lid_chat(&chat.id))
         .collect();
     let mut out = Vec::new();
     // The chat that was open can be gone: it was deleted while it was focused,
@@ -363,6 +429,41 @@ mod tests {
         chat.pinned_at = pinned_at;
         chat.archived = archived;
         chat
+    }
+
+    #[test]
+    fn a_possible_background_page_respects_the_cap_without_delaying_other_chats() {
+        let mut state = State::default();
+        state.configure(true, None);
+        state.set_chats(&[
+            chat("a", 20, false, 0, false),
+            chat("b", 10, false, 0, false),
+        ]);
+        state.pages.insert("a".into(), HISTORY_MAX_PAGES - 1);
+        let now = Instant::now();
+        state.start_history("a".into());
+        state.defer_history("a", now, true);
+        assert!(!state.holds("a"));
+        assert_eq!(state.next_history(now, false).as_deref(), Some("b"));
+        assert!(state.exhausted.is_empty());
+    }
+
+    #[test]
+    fn deferring_an_ambiguous_answer_leaves_other_chats_and_budgets_alone() {
+        let mut state = State::default();
+        state.configure(true, None);
+        state.set_chats(&[
+            chat("a", 20, false, 0, false),
+            chat("b", 10, false, 0, false),
+        ]);
+        let now = Instant::now();
+        state.start_history("a".into());
+        state.defer_history("a", now, false);
+        assert_eq!(state.next_history(now, false).as_deref(), Some("b"));
+        assert_eq!(state.history_retries["a"].failures, 0);
+        assert_eq!(state.history_retries["a"].due, now + HISTORY_GAP);
+        assert!(state.pages.is_empty());
+        assert!(state.exhausted.is_empty());
     }
 
     /// A chat is asked for the pages it is allowed and no more, and it leaves
@@ -962,6 +1063,40 @@ mod tests {
         assert_eq!(state.next_history(now, false).as_deref(), Some("b"));
         state.set_chats(&[chat("a", 2, false, 0, false), chat("b", 1, false, 0, false)]);
         assert!(!state.holds("a"), "a new chat list does not bring it back");
+    }
+
+    /// A privacy-id chat that merges into the phone-number chat keeps the
+    /// history turn, page count and retry delay already spent under it, so
+    /// the merged chat neither asks the same pages again nor waits out a
+    /// request the old spelling made.
+    #[test]
+    fn a_merged_chat_keeps_its_queue_place_pages_and_retry() {
+        let mut state = State::default();
+        state.configure(true, Some("9@lid".into()));
+        state.set_chats(&[
+            chat("9@lid", 3, false, 0, false),
+            chat("1@s.whatsapp.net", 2, false, 0, false),
+            chat("2@s.whatsapp.net", 1, false, 0, false),
+        ]);
+        let now = Instant::now();
+        state.start_history("9@lid".into());
+        state.merge_chat("9@lid", "1@s.whatsapp.net");
+        assert!(!state.holds("9@lid"), "the old spelling leaves the queue");
+        assert_eq!(state.focused.as_deref(), Some("1@s.whatsapp.net"));
+        assert!(
+            state.finish_history("1@s.whatsapp.net", true, now),
+            "the answer to the request that was in flight lands on the merge"
+        );
+        assert_eq!(state.pages.get("1@s.whatsapp.net"), Some(&1));
+        assert_eq!(
+            state
+                .queue
+                .iter()
+                .filter(|chat| *chat == "1@s.whatsapp.net")
+                .count(),
+            1,
+            "renaming must not leave a duplicate queue entry"
+        );
     }
 
     /// Channels and broadcast lists have no history the phone would send.

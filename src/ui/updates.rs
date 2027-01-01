@@ -5,12 +5,15 @@
 //! page reads one list per poster: a ring marks a poster with something new,
 //! and opening one marks their posts viewed here and on WhatsApp.
 
+use crate::bidi::PainterExt as _;
 use egui::{Align, Color32, Frame, Key, Layout, Margin, Rect, RichText, Sense, Vec2, pos2, vec2};
 
 use crate::app::App;
-use crate::bidi::{PainterExt as _, ResponseExt as _, TextEditExt as _};
+use crate::bidi::{ResponseExt as _, TextEditExt as _};
 use crate::i18n::{Locale, gettext};
-use crate::model::{Action, ChatId, Content, STATUS_LIFE_SECS, StatusUpdate};
+use crate::model::{
+    Action, ChatId, Content, STATUS_LIFE_SECS, StatusAudience, StatusAudienceMode, StatusUpdate,
+};
 use crate::theme::{self, Icon, Palette};
 use crate::ui::widgets;
 
@@ -160,7 +163,7 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
     schedule_expiry(ui.ctx(), &app.statuses);
     let groups = groups_for_app(app);
     let mut actions = Vec::new();
-    // The rows start right under the header, as the chat header's line.
+    // Each heading and poster occupies one 72-point slot.
     ui.spacing_mut().item_spacing.y = 0.0;
     egui::ScrollArea::vertical()
         .id_salt("status-list")
@@ -195,15 +198,101 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
                     });
                 return;
             }
+            ui.add_space(6.0);
+            let mut recent = Vec::new();
+            let mut viewed = Vec::new();
+            let mut hidden = Vec::new();
             for group in &groups {
-                row(app, ui, group, &mut actions);
+                if group.ours() {
+                    row(app, ui, group, &mut actions);
+                } else if app.muted_posters.contains(&group.sender) {
+                    hidden.push(group);
+                } else if group.unseen() > 0 {
+                    recent.push(group);
+                } else {
+                    viewed.push(group);
+                }
+            }
+            let locale = app.locale;
+            for (title, posters, collapsible) in [
+                (gettext(locale, "Recent"), recent, false),
+                (gettext(locale, "Viewed"), viewed, false),
+                (gettext(locale, "Hidden"), hidden, true),
+            ] {
+                if posters.is_empty() {
+                    continue;
+                }
+                let expanded = collapsible.then_some(&mut app.show_muted_statuses);
+                section_header(ui, &palette, &title, locale, expanded);
+                if !collapsible || app.show_muted_statuses {
+                    for group in posters {
+                        row(app, ui, group, &mut actions);
+                    }
+                }
             }
         });
     app.actions.extend(actions);
 }
 
-/// What a poster's row says under their name: how many posts, and how many
-/// of them are new.
+fn section_header(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    title: &str,
+    locale: Locale,
+    expanded: Option<&mut bool>,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+    let mut right = rect.right() - 10.0;
+    if let Some(open) = expanded {
+        let mut controls = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_max(rect.min, pos2(right, rect.bottom())))
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        let (label, spoken) = if *open {
+            (
+                gettext(locale, "Hide"),
+                gettext(locale, "Hide muted updates"),
+            )
+        } else {
+            (
+                gettext(locale, "Show"),
+                gettext(locale, "Show muted updates"),
+            )
+        };
+        let toggle = theme::link(
+            &mut controls,
+            label.as_ref(),
+            theme::regular(14.0),
+            palette.accent,
+        );
+        right = toggle.rect.left() - 8.0;
+        toggle.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), *open, spoken.as_ref())
+        });
+        theme::reveal_focus(&toggle);
+        theme::focus_outline(ui, toggle.id, toggle.rect.expand(3.0), 4.0);
+        if toggle.clicked() {
+            *open = !*open;
+        }
+    }
+    let left = rect.left() + 26.0;
+    let label = widgets::line(
+        ui,
+        title,
+        theme::regular(14.0),
+        palette.secondary,
+        (right - left).max(0.0),
+        1,
+    );
+    label.paint(
+        ui,
+        pos2(left, rect.top() + 40.0 - label.size().y / 2.0),
+        palette.secondary,
+    );
+}
+
+/// Keep post counts in the accessible name even though the ring shows them.
 fn row_summary(locale: Locale, group: &Group) -> String {
     let count = group.statuses.len();
     let summary = if count == 1 {
@@ -220,27 +309,24 @@ fn row_summary(locale: Locale, group: &Group) -> String {
     }
 }
 
-/// One poster's row, laid out as a chat row is: their picture with a ring
-/// (the accent's while something is unseen), their name, what they posted,
-/// and when.
+/// The poster's avatar, name and time of their latest update.
 fn row(app: &mut App, ui: &mut egui::Ui, group: &Group, actions: &mut Vec<Action>) {
-    super::mirror::row(ui, |ui| row_ltr(app, ui, group, actions))
-}
-
-fn row_ltr(app: &mut App, ui: &mut egui::Ui, group: &Group, actions: &mut Vec<Action>) {
-    use super::chats::row_layout as layout;
+    let layout = super::chats::row_layout(&app.palette);
     let palette = app.palette;
     let locale = app.locale;
     let selected =
         app.status_viewer.as_deref() == Some(group.sender.as_str()) && !app.status_composing;
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, theme::ROW_HEIGHT), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, layout.height), Sense::hover());
     let response = ui
         .interact(rect, row_id(&group.sender), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     theme::reveal_focus(&response);
     let unseen = group.unseen() > 0;
-    let stamp = crate::util::chat_stamp(locale, group.latest());
+    let latest = group.latest();
+    let stamp = gettext(locale, "{date} at {time}")
+        .replace("{date}", &crate::util::day_label(locale, latest))
+        .replace("{time}", &crate::util::clock(latest));
     let summary = row_summary(locale, group);
     let name = group.title(locale);
     let spoken = format!("{name}, {summary}, {stamp}");
@@ -264,8 +350,11 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, group: &Group, actions: &mut Vec<Ac
         widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
     }
     let avatar_rect = Rect::from_center_size(
-        pos2(rect.left() + layout::AVATAR_CENTER, rect.center().y),
-        Vec2::splat(layout::AVATAR),
+        pos2(
+            crate::rtl::ahead(ui, crate::rtl::start_edge(ui, rect), layout.avatar_center),
+            rect.center().y,
+        ),
+        Vec2::splat(layout.avatar),
     );
     let picture = app.avatar(&group.sender);
     widgets::paint_avatar(
@@ -276,21 +365,18 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, group: &Group, actions: &mut Vec<Ac
         &group.sender,
         picture.as_deref(),
     );
-    // The ring stands clear of the picture, inside the row's highlight.
-    ui.painter().circle_stroke(
-        avatar_rect.center(),
-        layout::AVATAR / 2.0 + RING_GAP + RING_WIDTH / 2.0,
-        (
-            RING_WIDTH,
-            if unseen {
-                palette.accent
-            } else {
-                palette.outline
-            },
-        ),
-    );
-    let left = rect.left() + layout::TEXT_LEFT;
-    let right = rect.right() - layout::RIGHT_INSET;
+    for (index, post) in group.statuses.iter().enumerate() {
+        paint_segment(
+            ui.painter(),
+            avatar_rect.center(),
+            layout.avatar + 8.0,
+            index,
+            group.statuses.len(),
+            palette.status_ring(post.viewed),
+        );
+    }
+    let left = crate::rtl::ahead(ui, crate::rtl::start_edge(ui, rect), layout.text_left);
+    let right = crate::rtl::behind(ui, crate::rtl::end_edge(ui, rect), layout.right_inset);
     let (stamp_color, line_color) = if unseen {
         (palette.accent, palette.secondary)
     } else {
@@ -298,45 +384,87 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, group: &Group, actions: &mut Vec<Ac
     };
     let stamp =
         ui.painter()
-            .bidi_layout_no_wrap(stamp, theme::regular(layout::STAMP_SIZE), stamp_color);
-    let name_top = rect.top() + layout::NAME_TOP;
-    ui.painter().galley(
-        pos2(right - stamp.size().x, name_top + 1.0),
-        stamp.clone(),
-        stamp_color,
-    );
+            .bidi_layout_no_wrap(stamp, theme::regular(layout.stamp_size), stamp_color);
+    let name_top = rect.top() + layout.name_top;
+    let stamp_width = stamp.size().x;
+    let stamp_x = crate::rtl::text_at_end(ui, right, stamp_width);
+    ui.painter()
+        .galley(pos2(stamp_x, name_top + 1.0), stamp.clone(), stamp_color);
     let name_font = if unseen {
-        theme::semibold(layout::NAME_SIZE)
+        theme::semibold(layout.name_size)
     } else {
-        theme::medium(layout::NAME_SIZE)
+        theme::medium(layout.name_size)
     };
-    let name_width = (right - stamp.size().x - 8.0 - left).max(0.0);
-    widgets::line(ui, &name, name_font, palette.text, name_width, 1).paint(
+    let name_width = crate::rtl::name_width_before_stamp(ui, left, right, stamp_width);
+    let name_line = widgets::line(ui, &name, name_font, palette.text, name_width, 1);
+    name_line.paint(
         ui,
-        pos2(left, name_top),
+        pos2(
+            crate::rtl::text_left(ui, left, name_line.size().x),
+            name_top,
+        ),
         palette.text,
     );
-    widgets::line(
+    let summary_line = widgets::line(
         ui,
         &summary,
-        theme::regular(layout::LINE_SIZE),
+        theme::regular(layout.line_size),
         line_color,
-        (right - left).max(0.0),
+        crate::rtl::room(ui, left, right),
         1,
-    )
-    .paint(ui, pos2(left, rect.top() + layout::LINE_TOP), line_color);
+    );
+    summary_line.paint(
+        ui,
+        pos2(
+            crate::rtl::text_left(ui, left, summary_line.size().x),
+            rect.top() + layout.line_top,
+        ),
+        line_color,
+    );
 }
 
-/// The ring around a poster's picture: its width, and its gap to the picture.
-const RING_WIDTH: f32 = 2.0;
-const RING_GAP: f32 = 2.0;
+/// WhatsApp Web draws a 104-unit SVG in a 48-point box, with a 50-unit
+/// radius, a 4-unit stroke and a 10-unit gap between round-ended arcs.
+fn paint_segment(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    diameter: f32,
+    index: usize,
+    count: usize,
+    color: Color32,
+) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let scale = diameter / 104.0;
+    let radius = 50.0 * scale;
+    let width = 4.0 * scale;
+    if count == 1 {
+        // egui strokes circles outside their radius but centres strokes on paths.
+        painter.circle_stroke(center, radius - width / 2.0, (width, color));
+        return;
+    }
+    let span = TAU / count as f32;
+    let gap = (10.0 * scale / radius).min(span / 2.0);
+    let start = index as f32 * span - FRAC_PI_2 + gap / 2.0;
+    let steps = 64_usize.div_ceil(count);
+    let points: Vec<_> = (0..=steps)
+        .map(|step| {
+            let angle = start + (span - gap) * step as f32 / steps as f32;
+            center + Vec2::angled(angle) * radius
+        })
+        .collect();
+    painter.circle_filled(points[0], width / 2.0, color);
+    painter.circle_filled(points[steps], width / 2.0, color);
+    painter.add(egui::Shape::line(points, (width, color)));
+}
 
 /// The pane beside the list: the viewer, the composer, or what Updates is.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     schedule_expiry(ui.ctx(), &app.statuses);
     // The header and the body meet with no gap: the body keeps its own room.
     ui.spacing_mut().item_spacing.y = 0.0;
-    if app.status_composing {
+    if app.status_composing && app.status_privacy_open {
+        privacy(app, ui);
+    } else if app.status_composing {
         composer(app, ui);
     } else if let Some(sender) = app.status_viewer.clone() {
         viewer(app, ui, &sender);
@@ -363,16 +491,19 @@ pub(crate) fn header_rect_id() -> egui::Id {
 
 /// The pane's header, as tall as the chat header and laid out as it is: a
 /// picture when the pane shows a person's posts, the title with a line
-/// under it, and Close at the right. Returns whether Close was clicked.
+/// under it, and, at the right, a heart for `like` (whether it is liked)
+/// and Close. Returns whether Close and the heart were clicked.
 fn header(
     app: &mut App,
     ui: &mut egui::Ui,
     person: Option<(&str, &str)>,
     title: &str,
     subtitle: Option<&str>,
-) -> bool {
+    like: Option<bool>,
+) -> (bool, bool) {
     let palette = app.palette;
     let mut close = false;
+    let mut liked = false;
     let rect = Frame::new()
         .fill(palette.panel)
         .inner_margin(Margin::symmetric(14, 8))
@@ -400,7 +531,28 @@ fn header(
                         gettext(app.locale, "Close").as_ref(),
                     )
                     .clicked();
-                    ui.with_layout(super::mirror::from_start(ui, Align::Center), |ui| {
+                    if let Some(is_liked) = like {
+                        ui.add_space(4.0);
+                        let color = if is_liked {
+                            palette.danger
+                        } else {
+                            palette.secondary
+                        };
+                        liked = theme::icon_button(
+                            ui,
+                            Icon::Heart,
+                            18.0,
+                            color,
+                            if is_liked {
+                                palette.danger
+                            } else {
+                                palette.text
+                            },
+                            gettext(app.locale, if is_liked { "Unlike" } else { "Like" }).as_ref(),
+                        )
+                        .clicked();
+                    }
+                    ui.with_layout(crate::rtl::start(ui, Align::Center), |ui| {
                         if let Some((name, id)) = person {
                             let picture = app.avatar(id);
                             widgets::avatar(ui, &palette, name, id, 40.0, picture.as_deref());
@@ -457,10 +609,10 @@ fn header(
         ui.painter().rect_filled(
             Rect::from_x_y_ranges(rect.x_range(), (rect.bottom() - 1.0)..=rect.bottom()),
             0.0,
-            palette.outline,
+            palette.hairline(),
         );
     }
-    close
+    (close, liked)
 }
 
 /// The pane's body under its header, with [`PAD`] on every side.
@@ -509,14 +661,72 @@ fn viewer(app: &mut App, ui: &mut egui::Ui, sender: &str) {
     }
     let stamp = crate::util::chat_stamp(locale, status.timestamp);
     let title = group.title(locale);
-    if header(
+    // Our own posts cannot be liked, and the heart shows what was sent.
+    let is_liked = !status.from_me && app.status_liked.contains(&status.id);
+    let (close, like) = header(
         app,
         ui,
         Some((&group.name, &group.sender)),
         &title,
         Some(&stamp),
-    ) {
+        (!status.from_me).then_some(is_liked),
+    );
+    if close {
         app.actions.push(Action::CloseStatusViewer);
+    }
+    if like {
+        app.actions.push(Action::LikeStatus {
+            id: status.id.clone(),
+            sender: group.sender.clone(),
+        });
+    }
+    if status.from_me {
+        ui.horizontal(|ui| {
+            let viewers = app.status_viewers.get(&status.id);
+            ui.menu_button(
+                format!("Views ({})", viewers.map_or(0, |set| set.len())),
+                |ui| {
+                    crate::bidi::label(ui, "Read receipts received here");
+                    for person in viewers.into_iter().flatten() {
+                        crate::bidi::label(ui, app.display_name(person));
+                    }
+                },
+            );
+            ui.menu_button("Delete", |ui| {
+                if ui.button("Delete my status for everyone").clicked() {
+                    app.backend
+                        .send(crate::backend::Command::DeleteStatus(status.id.clone()));
+                    ui.close();
+                }
+            });
+        });
+    } else {
+        if app.status_reply.0 != status.id {
+            app.status_reply = (status.id.clone(), String::new());
+        }
+        ui.horizontal(|ui| {
+            let reply = ui.add(
+                egui::TextEdit::singleline(&mut app.status_reply.1)
+                    .bidi_hint_text(ui, "Reply privately", egui::FontSelection::Default)
+                    .desired_width((ui.available_width() - 85.0).max(40.0)),
+            );
+            let send = ui.button("Send").clicked()
+                || (reply.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if send && !app.status_reply.1.trim().is_empty() {
+                let text = std::mem::take(&mut app.status_reply.1);
+                app.backend.send(crate::backend::Command::SendText {
+                    chat: status.sender.clone(),
+                    capitalize: app.settings.capitalize_messages,
+                    text,
+                    quoting: Some(crate::model::ReplyTarget {
+                        id: status.id.clone(),
+                        chat: Some("status@broadcast".into()),
+                    }),
+                    mentions: vec![],
+                    preview: None,
+                });
+            }
+        });
     }
     let mut actions = Vec::new();
     body(&palette, ui, |ui| {
@@ -612,17 +822,15 @@ fn post(
                 radius,
                 background_color(status.background.unwrap_or(BACKGROUNDS[0])),
             );
-            // Laid out as a message body is, so Arabic and Hebrew read
-            // right to left (#1409), with each row centred on the card.
-            let laid = widgets::paragraph(
-                ui,
-                text,
-                theme::semibold(22.0),
-                Color32::WHITE,
-                inner.width(),
-                Align::Center,
-            );
-            let height = laid.size().y;
+            let style = crate::markup::Style {
+                size: 22.0,
+                color: Color32::WHITE,
+                secondary: Color32::from_white_alpha(200),
+                link: Color32::from_rgb(170, 215, 255),
+                mention: Color32::WHITE,
+            };
+            let laid = crate::markup::layout(ui, text, &[], &style, inner.width());
+            let height = laid.galley.size().y;
             // Long statuses scroll inside the card instead of leaving it.
             egui::ScrollArea::vertical()
                 .id_salt(("status-text", &status.id))
@@ -631,7 +839,7 @@ fn post(
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(((inner.height() - height) / 2.0).max(0.0));
-                        laid.show(ui, Color32::WHITE);
+                        linked_text(ui, &laid, actions);
                     });
                 });
         }
@@ -677,7 +885,15 @@ fn post(
                 ),
             }
             if let Some(caption) = caption {
-                caption_below(ui, &palette, inner, picture_area, caption);
+                caption_under(
+                    ui,
+                    &palette,
+                    caption,
+                    inner,
+                    picture_area.bottom() + GAP,
+                    &status.id,
+                    actions,
+                );
             }
         }
         Content::Video { caption, media, .. } => {
@@ -713,7 +929,7 @@ fn post(
                     ui,
                     ClipArea {
                         picture: picture_area,
-                        controls: controls_area(picture_area, inner),
+                        controls: super::conversation::video_controls_area(picture_area, inner),
                     },
                     status,
                     path,
@@ -744,7 +960,15 @@ fn post(
                 }
             }
             if let Some(caption) = caption {
-                caption_below(ui, &palette, inner, picture_area, caption);
+                caption_under(
+                    ui,
+                    &palette,
+                    caption,
+                    inner,
+                    picture_area.bottom() + GAP,
+                    &status.id,
+                    actions,
+                );
             }
         }
         other => {
@@ -779,18 +1003,6 @@ fn caption_height(ui: &egui::Ui, palette: &Palette, inner: Rect, caption: &str) 
 }
 
 /// A caption under the picture or video it describes.
-fn caption_below(ui: &mut egui::Ui, palette: &Palette, inner: Rect, above: Rect, caption: &str) {
-    let mut below = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_max(
-                pos2(inner.left(), above.bottom() + GAP),
-                inner.max,
-            ))
-            .layout(Layout::top_down(Align::Center)),
-    );
-    caption_text(&below, palette, inner, caption).show(&mut below, palette.text);
-}
-
 /// What a post says while its picture or video is not here.
 struct MissingMedia<'a> {
     failed: bool,
@@ -843,27 +1055,6 @@ fn missing(
     {
         actions.push(Action::RetryStatusMedia { id: id.to_owned() });
     }
-}
-
-/// The narrowest bar that holds the video's play button, time, seek track,
-/// speed and sound without overlapping.
-const CONTROLS_MIN_WIDTH: f32 = 240.0;
-
-/// Where a status clip's controls go: along the clip's foot, but at least
-/// [`CONTROLS_MIN_WIDTH`] wide (as far as the card allows), so a tall clip in
-/// a short window keeps its seek track and buttons apart.
-fn controls_area(picture: Rect, room: Rect) -> Rect {
-    let width = picture
-        .width()
-        .max(CONTROLS_MIN_WIDTH)
-        .min(room.width().max(picture.width()));
-    let left = (picture.center().x - width / 2.0)
-        .max(room.left())
-        .min(room.right() - width);
-    Rect::from_min_max(
-        pos2(left, picture.top()),
-        pos2(left + width, picture.bottom()),
-    )
 }
 
 /// Where a status clip draws: the picture, and the bar under its controls.
@@ -957,6 +1148,61 @@ fn clip(
         }
     }
 }
+/// Draws a post's caption under `top`, wrapped to `area`'s width.
+fn caption_under(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    caption: &str,
+    area: Rect,
+    top: f32,
+    id: &str,
+    actions: &mut Vec<Action>,
+) {
+    let top = top.min(area.bottom());
+    let mut below = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_max(pos2(area.left(), top), area.max))
+            .layout(Layout::top_down(Align::Center)),
+    );
+    let style = crate::markup::Style {
+        size: 14.0,
+        color: palette.text,
+        secondary: palette.secondary,
+        link: palette.link,
+        mention: palette.accent,
+    };
+    // A caption longer than its room scrolls instead of leaving the card.
+    egui::ScrollArea::vertical()
+        .id_salt(("status-caption", id))
+        .auto_shrink([false, true])
+        .show(&mut below, |ui| {
+            ui.vertical_centered(|ui| {
+                let laid = crate::markup::layout(ui, caption, &[], &style, area.width());
+                linked_text(ui, &laid, actions);
+            });
+        });
+}
+
+/// Draws laid-out status text; a click on a link in it opens the link, as
+/// in a message.
+fn linked_text(ui: &mut egui::Ui, laid: &crate::markup::Text, actions: &mut Vec<Action>) {
+    let (rect, response) = ui.allocate_exact_size(laid.galley.size(), Sense::click());
+    // Painted text is invisible to screen readers unless its response
+    // carries the plain text.
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), laid.accessible_text())
+    });
+    crate::markup::paint(ui, laid, rect.min, Color32::WHITE);
+    let link = |pos| super::conversation::link_at_pos(laid, rect.min, pos);
+    if response.hover_pos().and_then(link).is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.clicked()
+        && let Some(url) = response.interact_pointer_pos().and_then(link)
+    {
+        actions.push(Action::OpenUrl(url.to_owned()));
+    }
+}
 
 /// One bar per post in the run: filled for what has been shown.
 fn progress(ui: &mut egui::Ui, palette: &Palette, count: usize, index: usize) {
@@ -981,7 +1227,16 @@ fn progress(ui: &mut egui::Ui, palette: &Palette, count: usize, index: usize) {
 fn composer(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
-    if header(app, ui, None, gettext(locale, "New status").as_ref(), None) {
+    if header(
+        app,
+        ui,
+        None,
+        gettext(locale, "New status").as_ref(),
+        None,
+        None,
+    )
+    .0
+    {
         app.actions.push(Action::ComposeStatus);
     }
     let posting = app.status_posting.is_some();
@@ -997,7 +1252,25 @@ fn composer(app: &mut App, ui: &mut egui::Ui) {
         if let Some(path) = app.status_image.clone() {
             ui.painter().rect_filled(card, radius, palette.surface);
             let area = card.shrink(PAD);
-            ui.put(area, widgets::file_image(ui, &path).max_size(area.size()));
+            if crate::model::is_status_video(&path) {
+                // A video shows as its name: decoding a frame here would
+                // stall the window.
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut middle = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(area)
+                        .layout(Layout::top_down(Align::Center)),
+                );
+                middle.add_space(((area.height() - 60.0) / 2.0).max(0.0));
+                theme::icon(&mut middle, Icon::Video, 32.0, palette.secondary);
+                middle.add_space(8.0);
+                theme::text(&mut middle, name, theme::regular(14.0), palette.text);
+            } else {
+                ui.put(area, widgets::file_image(ui, &path).max_size(area.size()));
+            }
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), CONTROLS),
                 super::mirror::from_start(ui, Align::Center),
@@ -1009,13 +1282,14 @@ fn composer(app: &mut App, ui: &mut egui::Ui) {
                         18.0,
                         palette.secondary,
                         palette.text,
-                        gettext(locale, "Remove the picture").as_ref(),
+                        gettext(locale, "Remove").as_ref(),
                     )
                     .clicked()
                     {
                         app.status_image = None;
                     }
-                    ui.with_layout(super::mirror::from_end(ui, Align::Center), |ui| {
+                    privacy_button(app, ui, &mut actions);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
                         let post = ui.add_enabled_ui(!posting, |ui| {
                             theme::icon_button(
@@ -1100,17 +1374,300 @@ fn composer(app: &mut App, ui: &mut egui::Ui) {
                         18.0,
                         palette.secondary,
                         palette.text,
-                        gettext(locale, "Add a picture").as_ref(),
+                        gettext(locale, "Add a picture or video").as_ref(),
                     )
                     .clicked()
                     {
                         actions.push(Action::PickStatusImage);
                     }
+                    privacy_button(app, ui, &mut actions);
                 });
             },
         );
     });
     app.actions.extend(actions);
+}
+
+/// Opens the status privacy page.
+fn privacy_button(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    let palette = app.palette;
+    if theme::icon_button(
+        ui,
+        Icon::Eye,
+        18.0,
+        palette.secondary,
+        palette.text,
+        gettext(app.locale, "Status privacy").as_ref(),
+    )
+    .clicked()
+    {
+        actions.push(Action::ShowStatusPrivacy(true));
+    }
+}
+
+/// Whether a privacy choice can be saved: "Only share with" needs someone.
+pub fn audience_ready(audience: &StatusAudience) -> bool {
+    match audience.mode {
+        Some(StatusAudienceMode::Only) => !audience.people.is_empty(),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+const PERSON_ROW: f32 = 52.0;
+
+/// Who sees our status updates: the phone's setting, read and saved through
+/// WhatsApp, with the people for "except" and "only".
+fn privacy(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let locale = app.locale;
+    if header(
+        app,
+        ui,
+        None,
+        gettext(locale, "Status privacy").as_ref(),
+        None,
+        None,
+    )
+    .0
+    {
+        app.actions.push(Action::ShowStatusPrivacy(false));
+    }
+    let mut actions = Vec::new();
+    body(&palette, ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let draft = match &app.status_audience {
+            None => {
+                theme::spinner(ui, 20.0, palette.accent);
+                return;
+            }
+            Some(None) => {
+                theme::text(
+                    ui,
+                    gettext(
+                        locale,
+                        "Your status privacy has not reached this device yet. Open WhatsApp on your phone to sync it.",
+                    ),
+                    theme::regular(14.0),
+                    palette.secondary,
+                );
+                return;
+            }
+            Some(Some(_)) => app.status_audience_draft.clone(),
+        };
+        let Some(draft) = draft else {
+            return;
+        };
+        theme::text(
+            ui,
+            gettext(locale, "Who can see my status updates"),
+            theme::semibold(14.0),
+            palette.text,
+        );
+        if app.status_audience_saving {
+            ui.disable();
+        }
+        if draft.mode.is_none() {
+            theme::text(
+                ui,
+                gettext(
+                    locale,
+                    "Your phone shares your status with a list made there. Choosing here replaces it.",
+                ),
+                theme::regular(13.0),
+                palette.secondary,
+            );
+        }
+        for (mode, label) in [
+            (StatusAudienceMode::Contacts, gettext(locale, "My contacts")),
+            (
+                StatusAudienceMode::Except,
+                gettext(locale, "My contacts except…"),
+            ),
+            (
+                StatusAudienceMode::Only,
+                gettext(locale, "Only share with…"),
+            ),
+        ] {
+            if mode_row(ui, &palette, label.as_ref(), draft.mode == Some(mode)) {
+                actions.push(Action::SetStatusAudienceMode(mode));
+            }
+        }
+        let saving = app.status_audience_saving;
+        let changed = app
+            .status_audience
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_none_or(|saved| *saved != draft);
+        let ready = audience_ready(&draft) && changed && !saving;
+        let listing = matches!(
+            draft.mode,
+            Some(StatusAudienceMode::Except | StatusAudienceMode::Only)
+        );
+        if listing {
+            ui.add_space(6.0);
+            let width = ui.available_width();
+            super::widgets::search_field(
+                ui,
+                locale,
+                &palette,
+                egui::Id::unique("status-audience-search"),
+                &mut app.status_audience_search,
+                gettext(locale, "Search contacts").as_ref(),
+                width,
+            );
+            let needle = crate::util::search_key(app.status_audience_search.trim());
+            // Statuses go to saved contacts only, so only they are offered.
+            let mut people: Vec<ChatId> = super::dialogs::contact_choices(app, &needle)
+                .into_iter()
+                .filter(|id| {
+                    app.contacts.get(id).is_some_and(|c| c.saved) || draft.people.contains(id)
+                })
+                .collect();
+            if needle.is_empty() {
+                for id in &draft.people {
+                    if !people.contains(id) {
+                        people.push(id.clone());
+                    }
+                }
+            }
+            let height = (ui.available_height() - CONTROLS - GAP).max(PERSON_ROW);
+            egui::ScrollArea::vertical()
+                .id_salt("status-audience-people")
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show_rows(ui, PERSON_ROW, people.len(), |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for id in &people[range] {
+                        if person_row(app, ui, id, draft.people.contains(id)) {
+                            actions.push(Action::ToggleStatusAudiencePerson(id.clone()));
+                        }
+                    }
+                });
+        }
+        ui.add_space(GAP);
+        ui.horizontal(|ui| {
+            if saving {
+                theme::spinner(ui, 16.0, palette.accent);
+            }
+            if listing {
+                let count = draft.people.len();
+                theme::text(
+                    ui,
+                    crate::i18n::ngettext(
+                        locale,
+                        "{count} selected",
+                        "{count} selected",
+                        count as u32,
+                    )
+                    .replace("{count}", &count.to_string()),
+                    theme::regular(13.5),
+                    palette.secondary,
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let save = gettext(locale, "Save");
+                let clicked = ui
+                    .add_enabled_ui(ready, |ui| theme::pill_button(ui, &palette, &save, true))
+                    .inner
+                    .clicked();
+                if clicked && ready {
+                    actions.push(Action::SaveStatusAudience);
+                }
+            });
+        });
+    });
+    app.actions.extend(actions);
+}
+
+/// One of the three privacy choices. Returns whether it was clicked.
+fn mode_row(ui: &mut egui::Ui, palette: &Palette, label: &str, selected: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    theme::reveal_focus(&response);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, label)
+    });
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            super::widgets::dialog_row_highlight(ui, rect, palette.surface_hover);
+        }
+        let dot = pos2(rect.left() + 18.0, rect.center().y);
+        ui.painter().circle_stroke(
+            dot,
+            8.0,
+            (
+                2.0,
+                if selected {
+                    palette.accent
+                } else {
+                    palette.secondary
+                },
+            ),
+        );
+        if selected {
+            ui.painter().circle_filled(dot, 4.5, palette.accent);
+        }
+        let line = widgets::line(
+            ui,
+            label,
+            theme::regular(14.5),
+            palette.text,
+            rect.width() - 44.0,
+            1,
+        );
+        line.paint(
+            ui,
+            pos2(rect.left() + 36.0, rect.center().y - line.size().y / 2.0),
+            palette.text,
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+/// One contact with its check box. Returns whether it was toggled.
+fn person_row(app: &mut App, ui: &mut egui::Ui, id: &str, picked: bool) -> bool {
+    let palette = app.palette;
+    let name = app.display_name(id);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), PERSON_ROW), Sense::click());
+    theme::reveal_focus(&response);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), picked, &name)
+    });
+    let mut toggled = false;
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            super::widgets::dialog_row_highlight(ui, rect, palette.surface_hover);
+        }
+        let check = Rect::from_center_size(
+            pos2(rect.right() - 18.0, rect.center().y),
+            Vec2::splat(20.0),
+        );
+        toggled = widgets::round_check(ui, &palette, check, id, picked, true, &name);
+        let avatar =
+            Rect::from_center_size(pos2(rect.left() + 23.0, rect.center().y), Vec2::splat(38.0));
+        let picture = app.avatar(id);
+        widgets::paint_avatar(ui, &palette, avatar, &name, id, picture.as_deref());
+        let line = widgets::line(
+            ui,
+            &name,
+            theme::medium(14.5),
+            palette.text,
+            rect.width() - 90.0,
+            1,
+        );
+        line.paint(
+            ui,
+            pos2(rect.left() + 50.0, rect.center().y - line.size().y / 2.0),
+            palette.text,
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+        || toggled
 }
 
 /// One background to pick for a text status.
@@ -1142,29 +1699,6 @@ fn swatch(app: &mut App, ui: &mut egui::Ui, background: u32) {
 
 #[cfg(test)]
 mod tests {
-    /// A tall clip in a short window keeps controls wide enough to use,
-    /// centred on it and inside the card; a wide clip keeps its own width.
-    #[test]
-    fn a_tall_clip_keeps_room_for_its_controls() {
-        use super::{CONTROLS_MIN_WIDTH, controls_area};
-        use egui::{Rect, pos2, vec2};
-        let room = Rect::from_min_size(pos2(10.0, 0.0), vec2(360.0, 240.0));
-        // 9:16 at 240 points tall is 135 wide.
-        let picture = Rect::from_center_size(room.center(), vec2(135.0, 240.0));
-        let controls = controls_area(picture, room);
-        assert_eq!(controls.width(), CONTROLS_MIN_WIDTH);
-        assert_eq!(controls.center().x, picture.center().x);
-        assert_eq!(controls.bottom(), picture.bottom());
-        assert!(room.contains_rect(controls));
-        // A card narrower than the minimum gives the controls all of it.
-        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 240.0));
-        let picture = Rect::from_center_size(narrow.center(), vec2(60.0, 240.0));
-        assert_eq!(controls_area(picture, narrow), narrow);
-        // A wide clip's controls are its own width.
-        let picture = Rect::from_center_size(room.center(), vec2(320.0, 180.0));
-        assert_eq!(controls_area(picture, room), picture);
-    }
-
     use super::*;
 
     fn status(id: &str, sender: &str, timestamp: i64, viewed: bool) -> StatusUpdate {
